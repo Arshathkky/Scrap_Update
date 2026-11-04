@@ -1,0 +1,1227 @@
+import { useEffect, useState, useMemo } from 'react';
+import {
+  Factory, Plus, Play, Sparkles, Layers, AlertCircle, CheckCircle2,
+  PieChart as PieIcon, Settings, BarChart3, Package, ArrowUpCircle, Trash2, Scale,
+} from 'lucide-react';
+import { supabase } from '@/lib/supabase';
+import {
+  ProductionUsageWithItem, ScrapItem, StockSummary,
+  CastingRecipe, CastingRecipeItem, CastingBatchRun,
+} from '@/lib/types';
+import { useAuth } from '@/context/AuthContext';
+import { Button } from '@/components/ui/Button';
+import { Card, StatCard } from '@/components/ui/Card';
+import { Modal } from '@/components/ui/Modal';
+import { Field, Input, Select, Textarea } from '@/components/ui/Form';
+import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
+import { PieChart, PieChartSlice } from '@/components/ui/PieChart';
+import { formatWeight, formatDateTime } from '@/lib/utils';
+
+const LOCAL_STORAGE_RECIPES_KEY = 'scrap_casting_recipes_v1';
+const LOCAL_STORAGE_BATCH_RUNS_KEY = 'scrap_casting_batch_runs_v1';
+
+export function ProductionPage() {
+  const { user } = useAuth();
+  const [activeTab, setActiveTab] = useState<'batches' | 'analytics' | 'adhoc'>('batches');
+  const [records, setRecords] = useState<ProductionUsageWithItem[]>([]);
+  const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
+  const [stockSummary, setStockSummary] = useState<StockSummary[]>([]);
+  const [recipes, setRecipes] = useState<CastingRecipe[]>([]);
+  const [batchRuns, setBatchRuns] = useState<CastingBatchRun[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Active selected recipe for planning & execution
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string>('');
+
+  // Target batch planner state
+  const [targetBatchesCount, setTargetBatchesCount] = useState<string>('10');
+
+  // Modals
+  const [loadBatchModalOpen, setLoadBatchModalOpen] = useState(false);
+  const [recipeModalOpen, setRecipeModalOpen] = useState(false);
+  const [adhocModalOpen, setAdhocModalOpen] = useState(false);
+  const [deleteUsageId, setDeleteUsageId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Load Batch form
+  const [loadBatchForm, setLoadBatchForm] = useState({
+    batchesToLoad: '1',
+    furnace_number: 'Furnace #1',
+    notes: '',
+  });
+
+  // Recipe editing form
+  const [recipeForm, setRecipeForm] = useState({
+    id: '',
+    name: '',
+    batch_size_kg: '1000',
+    target_batches: '10',
+    items: [] as CastingRecipeItem[],
+    notes: '',
+  });
+
+  // Ad-hoc single usage form
+  const [adhocForm, setAdhocForm] = useState({
+    scrap_item_id: '',
+    quantity: '',
+    reference: '',
+    notes: '',
+  });
+
+  // Load initial data
+  async function loadData() {
+    setLoading(true);
+
+    const [recRes, siRes, stockRes] = await Promise.all([
+      supabase.from('production_usage').select('*, scrap_items(*)').order('created_at', { ascending: false }),
+      supabase.from('scrap_items').select('*').eq('is_active', true).order('name'),
+      supabase.from('stock_summary').select('*'),
+    ]);
+
+    const activeItems = (siRes.data ?? []) as ScrapItem[];
+    setRecords((recRes.data ?? []) as ProductionUsageWithItem[]);
+    setScrapItems(activeItems);
+    setStockSummary((stockRes.data ?? []) as StockSummary[]);
+
+    // Load Recipes from DB or fallback to localStorage
+    const { data: dbRecipes, error: rErr } = await supabase.from('casting_recipes').select('*').order('created_at', { ascending: false });
+    if (!rErr && dbRecipes && dbRecipes.length > 0) {
+      setRecipes(dbRecipes as unknown as CastingRecipe[]);
+      if (!selectedRecipeId) setSelectedRecipeId(dbRecipes[0].id);
+    } else {
+      try {
+        const stored = localStorage.getItem(LOCAL_STORAGE_RECIPES_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored) as CastingRecipe[];
+          setRecipes(parsed);
+          if (parsed.length > 0 && !selectedRecipeId) setSelectedRecipeId(parsed[0].id);
+        } else if (activeItems.length >= 2) {
+          // Pre-populate with a sensible default foundry casting recipe
+          const defaultRecipe: CastingRecipe = {
+            id: `rec-${Date.now()}`,
+            name: 'Standard Aluminum Casting Mix',
+            batch_size_kg: 1000,
+            target_batches: 10,
+            is_active: true,
+            notes: 'High-tensile furnace melt batch',
+            created_at: new Date().toISOString(),
+            items: [
+              { scrap_item_id: activeItems[0]?.id || '', percentage: 45 },
+              { scrap_item_id: activeItems[1]?.id || '', percentage: 35 },
+              ...(activeItems[2] ? [{ scrap_item_id: activeItems[2].id, percentage: 20 }] : []),
+            ],
+          };
+          setRecipes([defaultRecipe]);
+          setSelectedRecipeId(defaultRecipe.id);
+          localStorage.setItem(LOCAL_STORAGE_RECIPES_KEY, JSON.stringify([defaultRecipe]));
+        }
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    // Load Batch Runs
+    const { data: dbRuns, error: runErr } = await supabase.from('casting_batch_runs').select('*').order('created_at', { ascending: false });
+    if (!runErr && dbRuns && dbRuns.length > 0) {
+      setBatchRuns(dbRuns as unknown as CastingBatchRun[]);
+    } else {
+      try {
+        const storedRuns = localStorage.getItem(LOCAL_STORAGE_BATCH_RUNS_KEY);
+        if (storedRuns) {
+          setBatchRuns(JSON.parse(storedRuns));
+        }
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  // Map of current stock
+  const stockMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    stockSummary.forEach((s) => {
+      map[s.scrap_item_id] = Math.max(0, Number(s.current_stock) || 0);
+    });
+    return map;
+  }, [stockSummary]);
+
+  // Current active recipe
+  const currentRecipe = useMemo(() => {
+    return recipes.find((r) => r.id === selectedRecipeId) || recipes[0] || null;
+  }, [recipes, selectedRecipeId]);
+
+  // Stock sufficiency calculations for current recipe
+  const recipeStockCalculations = useMemo(() => {
+    if (!currentRecipe) return null;
+
+    const batchSize = Number(currentRecipe.batch_size_kg) || 1000;
+    const targetBatches = Math.max(1, parseInt(targetBatchesCount, 10) || 10);
+
+    let maxPossibleBatches = Infinity;
+    let bottleneckItemName = '';
+    let bottleneckShortage = 0;
+
+    const ingredientDetails = currentRecipe.items.map((item) => {
+      const si = scrapItems.find((s) => s.id === item.scrap_item_id);
+      const name = si?.name || 'Scrap Material';
+      const pct = Number(item.percentage) || 0;
+      const neededPerBatch = (pct / 100) * batchSize;
+      const currentStock = stockMap[item.scrap_item_id] ?? 0;
+
+      const batchesSupported = neededPerBatch > 0 ? currentStock / neededPerBatch : 0;
+      if (batchesSupported < maxPossibleBatches) {
+        maxPossibleBatches = batchesSupported;
+        bottleneckItemName = name;
+        bottleneckShortage = Math.max(0, (targetBatches * neededPerBatch) - currentStock);
+      }
+
+      const totalNeededForTarget = neededPerBatch * targetBatches;
+      const shortageForTarget = Math.max(0, totalNeededForTarget - currentStock);
+      const coveragePct = totalNeededForTarget > 0 ? Math.min(100, (currentStock / totalNeededForTarget) * 100) : 100;
+
+      return {
+        scrap_item_id: item.scrap_item_id,
+        name,
+        percentage: pct,
+        neededPerBatch,
+        currentStock,
+        batchesSupported,
+        totalNeededForTarget,
+        shortageForTarget,
+        coveragePct,
+      };
+    });
+
+    const safeMaxBatches = maxPossibleBatches === Infinity ? 0 : Math.max(0, Math.floor(maxPossibleBatches));
+
+    return {
+      batchSize,
+      targetBatches,
+      maxPossibleBatches: safeMaxBatches,
+      exactMaxBatches: maxPossibleBatches === Infinity ? 0 : Math.max(0, maxPossibleBatches),
+      bottleneckItemName,
+      bottleneckShortage,
+      ingredientDetails,
+    };
+  }, [currentRecipe, stockMap, scrapItems, targetBatchesCount]);
+
+  // Pie chart data for current recipe criteria
+  const recipePieData: PieChartSlice[] = useMemo(() => {
+    if (!currentRecipe) return [];
+    return currentRecipe.items.map((it) => {
+      const si = scrapItems.find((s) => s.id === it.scrap_item_id);
+      const name = si?.name || 'Scrap Item';
+      const kg = ((it.percentage || 0) / 100) * (Number(currentRecipe.batch_size_kg) || 1000);
+      return {
+        label: name,
+        value: it.percentage || 0,
+        sublabel: `${kg.toFixed(0)} kg / batch`,
+      };
+    });
+  }, [currentRecipe, scrapItems]);
+
+  // Pie chart data for actual production consumption across all items
+  const actualUsagePieData: PieChartSlice[] = useMemo(() => {
+    const itemMap: Record<string, number> = {};
+    records.forEach((r) => {
+      const name = r.scrap_items?.name || 'Scrap Material';
+      itemMap[name] = (itemMap[name] || 0) + Number(r.quantity || 0);
+    });
+
+    const totalWeight = Object.values(itemMap).reduce((a, b) => a + b, 0);
+
+    return Object.entries(itemMap).map(([name, weight]) => ({
+      label: name,
+      value: totalWeight > 0 ? (weight / totalWeight) * 100 : 0,
+      sublabel: formatWeight(weight),
+    }));
+  }, [records]);
+
+  // Open Load Batch Modal
+  function openLoadBatch() {
+    setError(null);
+    setLoadBatchForm({
+      batchesToLoad: '1',
+      furnace_number: 'Furnace #1',
+      notes: '',
+    });
+    setLoadBatchModalOpen(true);
+  }
+
+  // Execute Batch Loading (Deduct stock and record usage)
+  async function handleExecuteBatchLoading() {
+    if (!currentRecipe || !recipeStockCalculations) return;
+    setError(null);
+
+    const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
+    if (count <= 0) {
+      setError('Please specify at least 1 batch to load.');
+      return;
+    }
+
+    if (count > recipeStockCalculations.maxPossibleBatches) {
+      setError(
+        `Insufficient stock for ${count} batches. Maximum loadable batches based on current inventory is ${recipeStockCalculations.maxPossibleBatches} batches.`
+      );
+      return;
+    }
+
+    setSaving(true);
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const batchNum = `BATCH-${dateStr}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const itemsConsumed = recipeStockCalculations.ingredientDetails.map((ing) => {
+      const qty = ing.neededPerBatch * count;
+      return {
+        scrap_item_id: ing.scrap_item_id,
+        scrap_item_name: ing.name,
+        quantity_kg: qty,
+        percentage: ing.percentage,
+      };
+    });
+
+    const totalBatchWeight = Number(currentRecipe.batch_size_kg) * count;
+
+    // 1. Create outward stock movements and production usage records
+    for (const item of itemsConsumed) {
+      // Production usage record
+      await supabase.from('production_usage').insert({
+        scrap_item_id: item.scrap_item_id,
+        quantity: item.quantity_kg,
+        reference: `Batch Loading: ${batchNum} (${currentRecipe.name})`,
+        notes: `${loadBatchForm.furnace_number} - ${loadBatchForm.notes || 'Batch casting loaded'}`,
+        created_by: user?.id,
+      });
+
+      // Outward stock movement
+      await supabase.from('stock_movements').insert({
+        scrap_item_id: item.scrap_item_id,
+        type: 'outward',
+        quantity: item.quantity_kg,
+        reference: `Casting Load: ${batchNum} (${currentRecipe.name})`,
+        created_by: user?.id,
+      });
+    }
+
+    // 2. Save batch run log
+    const newRun: CastingBatchRun = {
+      id: `run-${Date.now()}`,
+      batch_number: batchNum,
+      recipe_id: currentRecipe.id,
+      batch_size_kg: Number(currentRecipe.batch_size_kg),
+      batches_count: count,
+      total_weight_kg: totalBatchWeight,
+      items_consumed: itemsConsumed,
+      status: 'completed',
+      notes: `${loadBatchForm.furnace_number} • ${loadBatchForm.notes || ''}`,
+      created_by: user?.id || null,
+      created_at: new Date().toISOString(),
+    };
+
+    // Try DB insert for batch run
+    await supabase.from('casting_batch_runs').insert({
+      batch_number: newRun.batch_number,
+      recipe_id: newRun.recipe_id,
+      batch_size_kg: newRun.batch_size_kg,
+      batches_count: newRun.batches_count,
+      total_weight_kg: newRun.total_weight_kg,
+      items_consumed: newRun.items_consumed,
+      status: newRun.status,
+      notes: newRun.notes,
+      created_by: newRun.created_by,
+    });
+
+    const updatedRuns = [newRun, ...batchRuns];
+    setBatchRuns(updatedRuns);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_BATCH_RUNS_KEY, JSON.stringify(updatedRuns));
+    } catch (e) {
+      // ignore
+    }
+
+    setSaving(false);
+    setLoadBatchModalOpen(false);
+    loadData();
+  }
+
+  // Open Recipe Editor Modal
+  function openRecipeEditor(recipe?: CastingRecipe) {
+    setError(null);
+    if (recipe) {
+      setRecipeForm({
+        id: recipe.id,
+        name: recipe.name,
+        batch_size_kg: String(recipe.batch_size_kg),
+        target_batches: String(recipe.target_batches || 10),
+        items: [...recipe.items],
+        notes: recipe.notes || '',
+      });
+    } else {
+      setRecipeForm({
+        id: '',
+        name: 'New Casting Recipe',
+        batch_size_kg: '1000',
+        target_batches: '10',
+        items: scrapItems.slice(0, 3).map((si, i) => ({
+          scrap_item_id: si.id,
+          percentage: i === 0 ? 50 : i === 1 ? 30 : 20,
+        })),
+        notes: '',
+      });
+    }
+    setRecipeModalOpen(true);
+  }
+
+  // Handle Save Recipe
+  async function handleSaveRecipe() {
+    const totalPct = recipeForm.items.reduce((s, it) => s + (Number(it.percentage) || 0), 0);
+    if (Math.abs(totalPct - 100) > 0.01) {
+      setError(`Item percentages must total exactly 100%. Current total: ${totalPct.toFixed(1)}%`);
+      return;
+    }
+
+    setSaving(true);
+    const recipeId = recipeForm.id || `rec-${Date.now()}`;
+    const payload: CastingRecipe = {
+      id: recipeId,
+      name: recipeForm.name,
+      batch_size_kg: parseFloat(recipeForm.batch_size_kg) || 1000,
+      target_batches: parseInt(recipeForm.target_batches, 10) || 10,
+      items: recipeForm.items,
+      is_active: true,
+      notes: recipeForm.notes || null,
+      created_at: new Date().toISOString(),
+    };
+
+    // Try DB insert/update
+    await supabase.from('casting_recipes').upsert({
+      id: payload.id,
+      name: payload.name,
+      batch_size_kg: payload.batch_size_kg,
+      target_batches: payload.target_batches,
+      items: payload.items,
+      is_active: payload.is_active,
+      notes: payload.notes,
+    });
+
+    let updatedRecipes: CastingRecipe[] = [];
+    if (recipeForm.id) {
+      updatedRecipes = recipes.map((r) => (r.id === recipeForm.id ? payload : r));
+    } else {
+      updatedRecipes = [payload, ...recipes];
+    }
+
+    setRecipes(updatedRecipes);
+    setSelectedRecipeId(payload.id);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_RECIPES_KEY, JSON.stringify(updatedRecipes));
+    } catch (e) {
+      // ignore
+    }
+
+    setSaving(false);
+    setRecipeModalOpen(false);
+  }
+
+  // Handle Ad-hoc single issue save
+  async function handleSaveAdhoc() {
+    setError(null);
+    const qty = parseFloat(adhocForm.quantity) || 0;
+    if (qty <= 0) {
+      setError('Quantity must be greater than 0.');
+      return;
+    }
+    const avail = stockMap[adhocForm.scrap_item_id] ?? 0;
+    if (qty > avail) {
+      setError(`Insufficient stock. Current available is ${formatWeight(avail)}`);
+      return;
+    }
+
+    setSaving(true);
+    await supabase.from('production_usage').insert({
+      scrap_item_id: adhocForm.scrap_item_id,
+      quantity: qty,
+      reference: adhocForm.reference || 'Manual scrap issue',
+      notes: adhocForm.notes || null,
+      created_by: user?.id,
+    });
+
+    await supabase.from('stock_movements').insert({
+      scrap_item_id: adhocForm.scrap_item_id,
+      type: 'outward',
+      quantity: qty,
+      reference: `Production issue: ${adhocForm.reference || 'Manual usage'}`,
+      created_by: user?.id,
+    });
+
+    setSaving(false);
+    setAdhocModalOpen(false);
+    loadData();
+  }
+
+  // Handle delete usage record
+  async function handleDeleteUsage() {
+    if (!deleteUsageId) return;
+    const rec = records.find((r) => r.id === deleteUsageId);
+    if (rec) {
+      await supabase.from('stock_movements').insert({
+        scrap_item_id: rec.scrap_item_id,
+        type: 'inward',
+        quantity: rec.quantity,
+        reference: `Reversal of Production Usage: ${rec.reference || ''}`,
+        created_by: user?.id,
+      });
+    }
+    await supabase.from('production_usage').delete().eq('id', deleteUsageId);
+    setDeleteUsageId(null);
+    loadData();
+  }
+
+  if (loading) return <div className="py-20"><Spinner size={32} /></div>;
+
+  return (
+    <div className="space-y-6 animate-fade-in">
+      {/* Top Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900">Production Casting & Batch Loading</h2>
+          <p className="text-sm text-slate-500">
+            Define scrap composition criteria for casting batches (e.g. % Cable, % Profile, % Cutpieces), calculate loadable batches from stock, and track furnace melts.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            onClick={() => openRecipeEditor(currentRecipe || undefined)}
+          >
+            <Settings size={16} /> Recipe Criteria
+          </Button>
+          <Button
+            onClick={openLoadBatch}
+            disabled={!recipeStockCalculations || recipeStockCalculations.maxPossibleBatches === 0}
+            className="bg-emerald-600 hover:bg-emerald-700 text-white"
+          >
+            <Play size={16} /> Load Casting Batch
+          </Button>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex items-center gap-2 border-b border-slate-200 pb-2">
+        <button
+          onClick={() => setActiveTab('batches')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+            activeTab === 'batches'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Layers size={16} />
+          <span>Casting Batch Manager & Stock Sufficiency</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('analytics')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+            activeTab === 'analytics'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <PieIcon size={16} />
+          <span>Analytical View & Consumption Chart</span>
+          <span className="ml-1 text-xs px-2 py-0.5 rounded-full bg-slate-700 text-slate-200">
+            {records.length} logs
+          </span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('adhoc')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+            activeTab === 'adhoc'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <ArrowUpCircle size={16} />
+          <span>Single Scrap Issue</span>
+        </button>
+      </div>
+
+      {/* TAB 1: BATCH CASTING & STOCK CALCULATOR */}
+      {activeTab === 'batches' && (
+        <div className="space-y-6">
+          {/* Recipe Selector Bar */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Active Casting Recipe:</span>
+              <Select
+                value={selectedRecipeId}
+                onChange={(e) => setSelectedRecipeId(e.target.value)}
+                className="w-72 font-semibold text-slate-900"
+              >
+                {recipes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} ({formatWeight(Number(r.batch_size_kg))} / batch)
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <Button variant="outline" size="sm" onClick={() => openRecipeEditor()}>
+              <Plus size={15} /> Create New Recipe
+            </Button>
+          </div>
+
+          {/* Key Batch Metrics Grid */}
+          {recipeStockCalculations && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <StatCard
+                label="Batch Standard Size"
+                value={formatWeight(recipeStockCalculations.batchSize)}
+                icon={<Scale size={22} />}
+              />
+              <StatCard
+                label="Batches Loadable Right Now"
+                value={`${recipeStockCalculations.maxPossibleBatches} Batches`}
+                icon={<Play size={22} />}
+                color={recipeStockCalculations.maxPossibleBatches > 0 ? 'text-emerald-600' : 'text-red-600'}
+                trend={
+                  recipeStockCalculations.maxPossibleBatches > 0
+                    ? `${formatWeight(recipeStockCalculations.maxPossibleBatches * recipeStockCalculations.batchSize)} total scrap`
+                    : 'Stock depleted'
+                }
+              />
+              <StatCard
+                label="Bottleneck Scrap Material"
+                value={recipeStockCalculations.bottleneckItemName || 'None'}
+                icon={<AlertCircle size={22} />}
+                color="text-amber-600"
+                trend="Limits maximum loadable batches"
+              />
+              <StatCard
+                label="Target Batches Goal"
+                value={`${recipeStockCalculations.targetBatches} Batches`}
+                icon={<Layers size={22} />}
+                color="text-blue-600"
+                trend={`${formatWeight(recipeStockCalculations.targetBatches * recipeStockCalculations.batchSize)} required`}
+              />
+            </div>
+          )}
+
+          {/* Recipe Composition & Pie Chart Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Visual Pie Chart of Recipe Criteria */}
+            <Card
+              title="Casting Recipe Composition Criteria"
+              subtitle={`Required material percentage mix per ${formatWeight(recipeStockCalculations?.batchSize || 1000)} batch`}
+            >
+              <div className="py-2">
+                <PieChart
+                  data={recipePieData}
+                  size={190}
+                  donutThickness={34}
+                  centerLabel={formatWeight(recipeStockCalculations?.batchSize || 1000)}
+                  centerSublabel="Per Batch"
+                />
+              </div>
+
+              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                <span>Total Formula Mix: <strong>100%</strong></span>
+                <button
+                  onClick={() => openRecipeEditor(currentRecipe || undefined)}
+                  className="text-blue-600 hover:text-blue-700 font-medium"
+                >
+                  Edit recipe criteria
+                </button>
+              </div>
+            </Card>
+
+            {/* Target Batch Planning & Shortage Calculator */}
+            <div className="lg:col-span-2">
+              <Card
+                title="Stock Sufficiency & Target Batch Requirement Calculator"
+                subtitle="Calculates how many batches can be loaded and quantity needed to reach production target"
+                action={
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-500">Target Batches:</span>
+                    <Input
+                      type="number"
+                      min="1"
+                      max="1000"
+                      value={targetBatchesCount}
+                      onChange={(e) => setTargetBatchesCount(e.target.value)}
+                      className="w-20 h-8 text-xs font-bold text-center"
+                    />
+                  </div>
+                }
+              >
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                        <th className="px-3 py-2.5">Scrap Material</th>
+                        <th className="px-3 py-2.5 text-right">Recipe %</th>
+                        <th className="px-3 py-2.5 text-right">Per Batch (kg)</th>
+                        <th className="px-3 py-2.5 text-right">In Stock (kg)</th>
+                        <th className="px-3 py-2.5 text-right">Target Needed</th>
+                        <th className="px-3 py-2.5 text-right">Shortage to Procure</th>
+                        <th className="px-3 py-2.5 text-right">Sufficiency</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {recipeStockCalculations?.ingredientDetails.map((ing) => (
+                        <tr key={ing.scrap_item_id} className="hover:bg-slate-50/50">
+                          <td className="px-3 py-2.5 font-bold text-slate-900">{ing.name}</td>
+                          <td className="px-3 py-2.5 text-right font-semibold text-slate-700">{ing.percentage}%</td>
+                          <td className="px-3 py-2.5 text-right text-slate-600">{formatWeight(ing.neededPerBatch)}</td>
+                          <td className="px-3 py-2.5 text-right font-bold text-slate-900">{formatWeight(ing.currentStock)}</td>
+                          <td className="px-3 py-2.5 text-right text-blue-700 font-medium">
+                            {formatWeight(ing.totalNeededForTarget)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-bold">
+                            {ing.shortageForTarget > 0 ? (
+                              <span className="text-amber-700">+{formatWeight(ing.shortageForTarget)}</span>
+                            ) : (
+                              <span className="text-emerald-600 text-xs font-semibold">Sufficient</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            <span className={`inline-flex text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                              ing.coveragePct >= 100
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : ing.coveragePct >= 50
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}>
+                              {ing.coveragePct.toFixed(0)}%
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Bottleneck Warning */}
+                {recipeStockCalculations && recipeStockCalculations.bottleneckShortage > 0 && (
+                  <div className="mt-4 p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between text-xs text-amber-900">
+                    <div className="flex items-center gap-2">
+                      <AlertCircle size={16} className="text-amber-600 flex-shrink-0" />
+                      <span>
+                        <strong>Production Bottleneck:</strong> You need an additional{' '}
+                        <strong>{formatWeight(recipeStockCalculations.bottleneckShortage)}</strong> of{' '}
+                        <strong>{recipeStockCalculations.bottleneckItemName}</strong> to fulfill the{' '}
+                        {recipeStockCalculations.targetBatches} batches target.
+                      </span>
+                    </div>
+
+                    <Button
+                      size="sm"
+                      onClick={openLoadBatch}
+                      disabled={recipeStockCalculations.maxPossibleBatches === 0}
+                      className="h-7 text-xs bg-emerald-600 text-white"
+                    >
+                      Load {recipeStockCalculations.maxPossibleBatches} Available Batches
+                    </Button>
+                  </div>
+                )}
+              </Card>
+            </div>
+          </div>
+
+          {/* Casting Batch Execution History */}
+          <Card
+            title="Casting Batch Execution Logs"
+            subtitle="History of batch casting melts loaded and deducted from scrap stock"
+          >
+            {batchRuns.length === 0 ? (
+              <div className="py-8 text-center text-slate-400 text-sm">
+                No casting batches loaded yet. Click "Load Casting Batch" to execute a production melt.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                      <th className="px-3 py-2.5">Date & Time</th>
+                      <th className="px-3 py-2.5">Batch Run #</th>
+                      <th className="px-3 py-2.5 text-right">Batches</th>
+                      <th className="px-3 py-2.5 text-right">Total Melt Weight</th>
+                      <th className="px-3 py-2.5">Composition Deducted</th>
+                      <th className="px-3 py-2.5">Furnace / Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {batchRuns.map((run) => (
+                      <tr key={run.id} className="hover:bg-slate-50/50">
+                        <td className="px-3 py-2.5 text-slate-600 text-xs">{formatDateTime(run.created_at)}</td>
+                        <td className="px-3 py-2.5 font-bold text-slate-900">{run.batch_number}</td>
+                        <td className="px-3 py-2.5 text-right font-semibold text-blue-700">{run.batches_count} batch</td>
+                        <td className="px-3 py-2.5 text-right font-black text-slate-900">{formatWeight(run.total_weight_kg)}</td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex flex-wrap gap-1.5">
+                            {run.items_consumed.map((it, idx) => (
+                              <span key={idx} className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                                {it.scrap_item_name}: <strong>{formatWeight(it.quantity_kg)}</strong>
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600 text-xs">{run.notes || '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 2: ANALYTICAL VIEW & PRODUCTION CHARTS */}
+      {activeTab === 'analytics' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Actual Production Pie Chart */}
+            <Card
+              title="Actual Production Scrap Consumption"
+              subtitle="Percentage and total weight share of each scrap material consumed in production"
+            >
+              <div className="py-2">
+                <PieChart
+                  data={actualUsagePieData}
+                  size={200}
+                  donutThickness={36}
+                  centerLabel={formatWeight(records.reduce((s, r) => s + Number(r.quantity || 0), 0))}
+                  centerSublabel="Total Melted"
+                />
+              </div>
+            </Card>
+
+            {/* Consumption Summary Cards */}
+            <div className="lg:col-span-2 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <StatCard
+                  label="Total Scrap Consumed"
+                  value={formatWeight(records.reduce((s, r) => s + Number(r.quantity || 0), 0))}
+                  icon={<Factory size={22} />}
+                  color="text-red-600"
+                />
+                <StatCard
+                  label="Total Batch Runs"
+                  value={`${batchRuns.length} Runs`}
+                  icon={<Layers size={22} />}
+                  color="text-blue-600"
+                />
+                <StatCard
+                  label="Unique Scrap Items"
+                  value={actualUsagePieData.length}
+                  icon={<Package size={22} />}
+                />
+              </div>
+
+              {/* Material Consumption Breakdown Table */}
+              <Card title="Material Consumption Breakdown Table">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                        <th className="px-3 py-2">Material</th>
+                        <th className="px-3 py-2 text-right">Total Consumed (kg)</th>
+                        <th className="px-3 py-2 text-right">Consumption Share (%)</th>
+                        <th className="px-3 py-2 text-right">Current Stock Remaining</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {actualUsagePieData.map((slice, i) => {
+                        const si = scrapItems.find((s) => s.name === slice.label);
+                        const stock = si ? (stockMap[si.id] ?? 0) : 0;
+                        return (
+                          <tr key={i} className="hover:bg-slate-50/50">
+                            <td className="px-3 py-2 font-bold text-slate-900">{slice.label}</td>
+                            <td className="px-3 py-2 text-right font-semibold text-slate-900">{slice.sublabel}</td>
+                            <td className="px-3 py-2 text-right font-medium text-blue-700">{slice.value.toFixed(1)}%</td>
+                            <td className="px-3 py-2 text-right text-slate-700">{formatWeight(stock)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </Card>
+            </div>
+          </div>
+
+          {/* Detailed Production Logs */}
+          <Card title="Individual Production Usage History">
+            {records.length === 0 ? (
+              <p className="text-sm text-slate-400 py-6 text-center">No production usage records logged yet</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5">Material</th>
+                      <th className="px-3 py-2.5 text-right">Quantity Consumed</th>
+                      <th className="px-3 py-2.5">Batch / Reference</th>
+                      <th className="px-3 py-2.5">Notes</th>
+                      <th className="px-3 py-2.5 w-10"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {records.map((r) => (
+                      <tr key={r.id} className="hover:bg-slate-50/50">
+                        <td className="px-3 py-2.5 text-slate-600 text-xs">{formatDateTime(r.created_at)}</td>
+                        <td className="px-3 py-2.5 font-bold text-slate-900">{r.scrap_items?.name ?? '-'}</td>
+                        <td className="px-3 py-2.5 text-right font-bold text-red-600">-{formatWeight(Number(r.quantity))}</td>
+                        <td className="px-3 py-2.5 text-slate-700 text-xs">{r.reference || '-'}</td>
+                        <td className="px-3 py-2.5 text-slate-500 text-xs">{r.notes || '-'}</td>
+                        <td className="px-3 py-2.5 text-center">
+                          <button
+                            onClick={() => setDeleteUsageId(r.id)}
+                            className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50"
+                            title="Reverse usage"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 3: AD-HOC SINGLE SCRAP ISSUE */}
+      {activeTab === 'adhoc' && (
+        <Card
+          title="Manual / Ad-hoc Single Scrap Issue"
+          subtitle="Directly issue a single scrap material to furnace or foundry outside of standard casting batches"
+          action={
+            <Button onClick={() => { setError(null); setAdhocModalOpen(true); }}>
+              <Plus size={16} /> Issue Scrap Item
+            </Button>
+          }
+        >
+          <div className="py-6 text-center">
+            <p className="text-sm text-slate-500 mb-3">
+              Need to issue a single material (e.g. 50 kg of cable for trimming, or 100 kg of sheet)?
+            </p>
+            <Button onClick={() => { setError(null); setAdhocModalOpen(true); }}>
+              <Plus size={16} /> Record Single Scrap Issue
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Load Casting Batch Modal */}
+      <Modal
+        open={loadBatchModalOpen}
+        onClose={() => setLoadBatchModalOpen(false)}
+        title="Execute Casting Batch Load"
+        subtitle={`Deducts exact ingredients for "${currentRecipe?.name || 'Batch'}" from scrap inventory into the melting furnace.`}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setLoadBatchModalOpen(false)}>Cancel</Button>
+            <Button
+              onClick={handleExecuteBatchLoading}
+              disabled={saving || !recipeStockCalculations || recipeStockCalculations.maxPossibleBatches === 0}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
+              {saving ? <Spinner size={18} /> : 'Confirm & Deduct Stock'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 space-y-1">
+            <p className="font-bold">Available Stock Sufficiency:</p>
+            <p>
+              Current scrap inventory can support <strong>{recipeStockCalculations?.maxPossibleBatches}</strong> full batches (
+              {formatWeight((recipeStockCalculations?.maxPossibleBatches || 0) * (recipeStockCalculations?.batchSize || 1000))}).
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Batches to Load">
+              <Input
+                type="number"
+                min="1"
+                max={String(recipeStockCalculations?.maxPossibleBatches || 1)}
+                value={loadBatchForm.batchesToLoad}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, batchesToLoad: e.target.value })}
+              />
+            </Field>
+
+            <Field label="Target Furnace / Line">
+              <Select
+                value={loadBatchForm.furnace_number}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, furnace_number: e.target.value })}
+              >
+                <option value="Furnace #1 (Main Induction)">Furnace #1 (Main Induction)</option>
+                <option value="Furnace #2 (Alloy Melt)">Furnace #2 (Alloy Melt)</option>
+                <option value="Furnace #3 (Holding)">Furnace #3 (Holding)</option>
+                <option value="Casting Line A">Casting Line A</option>
+              </Select>
+            </Field>
+          </div>
+
+          {/* Live Preview of Deductions */}
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+            <p className="text-xs font-semibold text-slate-700">Stock Deductions Preview for this Load:</p>
+            <div className="space-y-1.5 text-xs">
+              {recipeStockCalculations?.ingredientDetails.map((ing) => {
+                const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
+                const toDeduct = ing.neededPerBatch * count;
+                return (
+                  <div key={ing.scrap_item_id} className="flex justify-between items-center text-slate-700">
+                    <span>{ing.name} ({ing.percentage}%):</span>
+                    <span className="font-bold text-red-600">-{formatWeight(toDeduct)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <Field label="Notes / Shift Supervisor">
+            <Textarea
+              value={loadBatchForm.notes}
+              onChange={(e) => setLoadBatchForm({ ...loadBatchForm, notes: e.target.value })}
+              placeholder="e.g. Morning melt batch, cast into 50kg ingots"
+              rows={2}
+            />
+          </Field>
+
+          {error && <p className="text-xs text-red-600 font-medium">{error}</p>}
+        </div>
+      </Modal>
+
+      {/* Recipe Criteria Configuration Modal */}
+      <Modal
+        open={recipeModalOpen}
+        onClose={() => setRecipeModalOpen(false)}
+        title={recipeForm.id ? 'Edit Casting Recipe Criteria' : 'Create Casting Recipe Criteria'}
+        subtitle="Set the required percentage mix of scrap items (Cable, Profile, Cutpieces, etc.) per casting batch."
+        size="lg"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setRecipeModalOpen(false)}>Cancel</Button>
+            <Button onClick={handleSaveRecipe} disabled={saving || !recipeForm.name}>
+              {saving ? <Spinner size={18} /> : 'Save Recipe'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Recipe Name">
+            <Input
+              value={recipeForm.name}
+              onChange={(e) => setRecipeForm({ ...recipeForm, name: e.target.value })}
+              placeholder="e.g. Standard Foundry Casting Mix"
+            />
+          </Field>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Batch Weight Size (kg)">
+              <Input
+                type="number"
+                step="1"
+                value={recipeForm.batch_size_kg}
+                onChange={(e) => setRecipeForm({ ...recipeForm, batch_size_kg: e.target.value })}
+                placeholder="1000"
+              />
+            </Field>
+
+            <Field label="Default Target Batches Goal">
+              <Input
+                type="number"
+                step="1"
+                value={recipeForm.target_batches}
+                onChange={(e) => setRecipeForm({ ...recipeForm, target_batches: e.target.value })}
+                placeholder="10"
+              />
+            </Field>
+          </div>
+
+          {/* Ingredient Rows */}
+          <div className="space-y-2">
+            <div className="flex justify-between items-center">
+              <p className="text-xs font-semibold text-slate-700">Composition Items & Percentages (Must total 100%)</p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setRecipeForm({
+                    ...recipeForm,
+                    items: [...recipeForm.items, { scrap_item_id: scrapItems[0]?.id || '', percentage: 0 }],
+                  });
+                }}
+                className="h-7 text-xs"
+              >
+                <Plus size={14} /> Add Item
+              </Button>
+            </div>
+
+            <div className="space-y-2 max-h-56 overflow-y-auto">
+              {recipeForm.items.map((it, idx) => (
+                <div key={idx} className="flex items-center gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                  <Select
+                    value={it.scrap_item_id}
+                    onChange={(e) => {
+                      const updated = [...recipeForm.items];
+                      updated[idx].scrap_item_id = e.target.value;
+                      setRecipeForm({ ...recipeForm, items: updated });
+                    }}
+                    className="flex-1 text-xs"
+                  >
+                    {scrapItems.map((si) => <option key={si.id} value={si.id}>{si.name}</option>)}
+                  </Select>
+
+                  <div className="flex items-center gap-1 w-28">
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="100"
+                      value={it.percentage}
+                      onChange={(e) => {
+                        const updated = [...recipeForm.items];
+                        updated[idx].percentage = parseFloat(e.target.value) || 0;
+                        setRecipeForm({ ...recipeForm, items: updated });
+                      }}
+                      className="text-xs text-right font-bold"
+                    />
+                    <span className="text-xs font-semibold text-slate-600">%</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecipeForm({
+                        ...recipeForm,
+                        items: recipeForm.items.filter((_, i) => i !== idx),
+                      });
+                    }}
+                    className="p-1.5 text-slate-400 hover:text-red-600"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Total Percentage Indicator */}
+            {(() => {
+              const totalPct = recipeForm.items.reduce((s, it) => s + (Number(it.percentage) || 0), 0);
+              const isValid = Math.abs(totalPct - 100) < 0.01;
+              return (
+                <div className={`p-2.5 rounded-lg flex justify-between items-center text-xs font-bold ${
+                  isValid ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-800 border border-red-200'
+                }`}>
+                  <span>Total Composition:</span>
+                  <span>{totalPct.toFixed(1)}% {isValid ? '(Valid 100%)' : '(Must equal 100%)'}</span>
+                </div>
+              );
+            })()}
+          </div>
+
+          <Field label="Notes (optional)">
+            <Textarea
+              value={recipeForm.notes}
+              onChange={(e) => setRecipeForm({ ...recipeForm, notes: e.target.value })}
+              placeholder="e.g. Standard formula for casting Grade-B ingots"
+              rows={2}
+            />
+          </Field>
+
+          {error && <p className="text-xs text-red-600 font-medium">{error}</p>}
+        </div>
+      </Modal>
+
+      {/* Ad-hoc Issue Modal */}
+      <Modal
+        open={adhocModalOpen}
+        onClose={() => setAdhocModalOpen(false)}
+        title="Record Single Scrap Issue"
+        subtitle="Issue scrap material for maintenance, casting trimming, or direct foundry usage."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setAdhocModalOpen(false)}>Cancel</Button>
+            <Button onClick={handleSaveAdhoc} disabled={saving || !adhocForm.quantity}>
+              {saving ? <Spinner size={18} /> : 'Issue Scrap'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Scrap Material">
+            <Select
+              value={adhocForm.scrap_item_id}
+              onChange={(e) => setAdhocForm({ ...adhocForm, scrap_item_id: e.target.value })}
+            >
+              <option value="">Select scrap item</option>
+              {scrapItems.map((si) => (
+                <option key={si.id} value={si.id}>
+                  {si.name} (Stock: {formatWeight(stockMap[si.id] ?? 0)})
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <Field label="Quantity to Issue (kg)">
+            <Input
+              type="number"
+              step="0.001"
+              value={adhocForm.quantity}
+              onChange={(e) => setAdhocForm({ ...adhocForm, quantity: e.target.value })}
+              placeholder="0.000"
+            />
+          </Field>
+
+          <Field label="Reference / Work Order">
+            <Input
+              type="text"
+              value={adhocForm.reference}
+              onChange={(e) => setAdhocForm({ ...adhocForm, reference: e.target.value })}
+              placeholder="e.g. WO-20261104-01"
+            />
+          </Field>
+
+          <Field label="Notes (optional)">
+            <Textarea
+              value={adhocForm.notes}
+              onChange={(e) => setAdhocForm({ ...adhocForm, notes: e.target.value })}
+              placeholder="Additional notes"
+              rows={2}
+            />
+          </Field>
+
+          {error && <p className="text-xs text-red-600 font-medium">{error}</p>}
+        </div>
+      </Modal>
+
+      {/* Confirm Delete Usage */}
+      <ConfirmDialog
+        open={!!deleteUsageId}
+        title="Reverse Production Usage"
+        message="Are you sure you want to reverse this production usage record? The consumed quantity will be credited back into available stock."
+        onConfirm={handleDeleteUsage}
+        onCancel={() => setDeleteUsageId(null)}
+        confirmLabel="Reverse & Restore Stock"
+      />
+    </div>
+  );
+}
