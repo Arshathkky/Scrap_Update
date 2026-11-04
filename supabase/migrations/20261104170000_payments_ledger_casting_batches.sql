@@ -99,3 +99,4 @@ CREATE INDEX IF NOT EXISTS idx_payments_vehicle ON payments(vehicle_id);
 CREATE INDEX IF NOT EXISTS idx_payments_txn ON payments(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date);
 CREATE INDEX IF NOT EXISTS idx_batch_runs_recipe ON casting_batch_runs(recipe_id);
+

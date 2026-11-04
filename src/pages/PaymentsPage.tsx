@@ -971,3 +971,4 @@ export function PaymentsPage() {
     </div>
   );
 }
+
