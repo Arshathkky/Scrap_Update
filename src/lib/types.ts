@@ -19,8 +19,11 @@ export type StockMovementType = 'inward' | 'outward';
 
 export interface Profile {
   id: string;
+  email?: string;
   full_name: string;
   role: UserRole;
+  permissions: string[];
+  permissions_configured?: boolean;
   created_at: string;
 }
 
@@ -132,6 +135,7 @@ export interface StockSummary {
   total_inward: number;
   total_outward: number;
   current_stock: number;
+  buffer_stock?: number;
 }
 
 export interface SupplierTarget {
@@ -231,4 +235,42 @@ export interface CastingBatchRun {
   created_by: string | null;
   created_at: string;
   casting_recipes?: CastingRecipe | null;
+}
+
+export interface BilletCostingMaterial {
+  id: string;
+  name: string;
+  price_per_kg: number;
+  category: 'supplier' | 'inhouse';
+  cable_weight_kg: number;
+  ulr_weight_kg: number;
+  ladder_weight_kg: number;
+}
+
+export interface BilletCostingConversion {
+  id: string;
+  name: string;
+  unit: string;
+  price_per_unit: number;
+  cable_qty: number;
+  ulr_qty: number;
+  ladder_qty: number;
+}
+
+export interface BilletCostingRecovery {
+  id: string;
+  name: string;
+  price_per_kg: number;
+  cable_qty: number;
+  ulr_qty: number;
+  ladder_qty: number;
+}
+
+export interface ScrapMixBatchItem {
+  id: string;
+  name: string;
+  cable_kg: number;
+  ladder_kg: number;
+  current_stock_kg: number;
+  manual_net_deficit?: number;
 }

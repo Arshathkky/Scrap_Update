@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard } from 'lucide-react';
+import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { ROLE_LABELS } from '@/lib/utils';
 import { UserRole } from '@/lib/types';
+import { hasPermission } from '@/lib/permissions';
 
 export type PageKey =
   | 'dashboard'
@@ -13,7 +14,8 @@ export type PageKey =
   | 'vehicles'
   | 'stock'
   | 'production'
-  | 'targets';
+  | 'targets'
+  | 'users';
 
 interface NavItem {
   key: PageKey;
@@ -32,6 +34,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'stock', label: 'Stock Overview', icon: Boxes, roles: ['management', 'scrap_controller', 'production'] },
   { key: 'production', label: 'Casting & Production', icon: Factory, roles: ['management', 'production'] },
   { key: 'targets', label: 'Supplier Targets', icon: Target, roles: ['management'] },
+  { key: 'users', label: 'User Management', icon: UserCog, roles: ['management'] },
 ];
 
 interface LayoutProps {
@@ -44,7 +47,9 @@ export function Layout({ currentPage, onNavigate, children }: LayoutProps) {
   const { profile, signOut } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const visibleItems = NAV_ITEMS.filter((item) => profile && item.roles.includes(profile.role));
+  const visibleItems = NAV_ITEMS.filter((item) => {
+    return hasPermission(profile, item.key, 'view');
+  });
 
   const navContent = (
     <nav className="space-y-1">
@@ -82,7 +87,7 @@ export function Layout({ currentPage, onNavigate, children }: LayoutProps) {
           <Menu size={20} />
         </button>
         <h1 className="text-lg font-semibold text-slate-900">
-          {NAV_ITEMS.find((item) => item.key === currentPage)?.label ?? 'Dashboard'}
+          {NAV_ITEMS.find((item) => item.key === currentPage)?.label ?? 'User Management'}
         </h1>
       </div>
       <div className="flex items-center gap-4">

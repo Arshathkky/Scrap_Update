@@ -2,11 +2,12 @@ import { useEffect, useState, useMemo } from 'react';
 import {
   Factory, Plus, Play, Sparkles, Layers, AlertCircle, CheckCircle2,
   PieChart as PieIcon, Settings, BarChart3, Package, ArrowUpCircle, Trash2, Scale,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import {
   ProductionUsageWithItem, ScrapItem, StockSummary,
-  CastingRecipe, CastingRecipeItem, CastingBatchRun,
+  CastingRecipe, CastingRecipeItem, CastingBatchRun, TransactionWithRelations,
 } from '@/lib/types';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/Button';
@@ -16,18 +17,25 @@ import { Field, Input, Select, Textarea } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { PieChart, PieChartSlice } from '@/components/ui/PieChart';
 import { formatWeight, formatDateTime } from '@/lib/utils';
+import { BilletCostingSheet } from '@/components/production/BilletCostingSheet';
+import { ScrapMixMatrix } from '@/components/production/ScrapMixMatrix';
+import { hasPermission } from '@/lib/permissions';
 
 const LOCAL_STORAGE_RECIPES_KEY = 'scrap_casting_recipes_v1';
 const LOCAL_STORAGE_BATCH_RUNS_KEY = 'scrap_casting_batch_runs_v1';
 
 export function ProductionPage() {
-  const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<'batches' | 'analytics' | 'adhoc'>('batches');
+  const { user, profile } = useAuth();
+  const canCreate = hasPermission(profile, 'production', 'create');
+  const canEdit = hasPermission(profile, 'production', 'edit');
+  const canDelete = hasPermission(profile, 'production', 'delete');
+  const [activeTab, setActiveTab] = useState<'costing_sheet' | 'mix_matrix' | 'batches' | 'analytics' | 'adhoc'>('costing_sheet');
   const [records, setRecords] = useState<ProductionUsageWithItem[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
   const [stockSummary, setStockSummary] = useState<StockSummary[]>([]);
   const [recipes, setRecipes] = useState<CastingRecipe[]>([]);
   const [batchRuns, setBatchRuns] = useState<CastingBatchRun[]>([]);
+  const [transactions, setTransactions] = useState<TransactionWithRelations[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Active selected recipe for planning & execution
@@ -73,16 +81,18 @@ export function ProductionPage() {
   async function loadData() {
     setLoading(true);
 
-    const [recRes, siRes, stockRes] = await Promise.all([
+    const [recRes, siRes, stockRes, txRes] = await Promise.all([
       supabase.from('production_usage').select('*, scrap_items(*)').order('created_at', { ascending: false }),
       supabase.from('scrap_items').select('*').eq('is_active', true).order('name'),
       supabase.from('stock_summary').select('*'),
+      supabase.from('transactions').select('*, transaction_items(*)'),
     ]);
 
     const activeItems = (siRes.data ?? []) as ScrapItem[];
     setRecords((recRes.data ?? []) as ProductionUsageWithItem[]);
     setScrapItems(activeItems);
     setStockSummary((stockRes.data ?? []) as StockSummary[]);
+    setTransactions((txRes.data ?? []) as unknown as TransactionWithRelations[]);
 
     // Load Recipes from DB or fallback to localStorage
     const { data: dbRecipes, error: rErr } = await supabase.from('casting_recipes').select('*').order('created_at', { ascending: false });
@@ -151,6 +161,28 @@ export function ProductionPage() {
     });
     return map;
   }, [stockSummary]);
+
+  const cableAverageCost = useMemo(() => {
+    const landedCosts: number[] = [];
+    transactions.forEach((transaction) => {
+      if (transaction.status !== 'completed') return;
+      (transaction.transaction_items ?? []).forEach((item) => {
+        const itemName = item.scrap_items?.name
+          ?? scrapItems.find((scrapItem) => scrapItem.id === item.scrap_item_id)?.name
+          ?? '';
+        if (!itemName.toLowerCase().includes('cable') || itemName.toLowerCase().includes('ingot')) return;
+
+        const weight = Number(item.payable_weight) || 0;
+        if (weight <= 0) return;
+        const landedCost = (Number(item.amount) || 0) + (Number(item.hire_cost_share) || 0);
+        landedCosts.push(landedCost / weight);
+      });
+    });
+
+    return landedCosts.length > 0
+      ? landedCosts.reduce((total, cost) => total + cost, 0) / landedCosts.length
+      : null;
+  }, [transactions, scrapItems]);
 
   // Current active recipe
   const currentRecipe = useMemo(() => {
@@ -246,6 +278,7 @@ export function ProductionPage() {
 
   // Open Load Batch Modal
   function openLoadBatch() {
+    if (!canCreate) return;
     setError(null);
     setLoadBatchForm({
       batchesToLoad: '1',
@@ -257,7 +290,7 @@ export function ProductionPage() {
 
   // Execute Batch Loading (Deduct stock and record usage)
   async function handleExecuteBatchLoading() {
-    if (!currentRecipe || !recipeStockCalculations) return;
+    if (!canCreate || !currentRecipe || !recipeStockCalculations) return;
     setError(null);
 
     const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
@@ -353,6 +386,7 @@ export function ProductionPage() {
 
   // Open Recipe Editor Modal
   function openRecipeEditor(recipe?: CastingRecipe) {
+    if (recipe ? !canEdit : !canCreate) return;
     setError(null);
     if (recipe) {
       setRecipeForm({
@@ -381,6 +415,7 @@ export function ProductionPage() {
 
   // Handle Save Recipe
   async function handleSaveRecipe() {
+    if (recipeForm.id ? !canEdit : !canCreate) return;
     const totalPct = recipeForm.items.reduce((s, it) => s + (Number(it.percentage) || 0), 0);
     if (Math.abs(totalPct - 100) > 0.01) {
       setError(`Item percentages must total exactly 100%. Current total: ${totalPct.toFixed(1)}%`);
@@ -432,6 +467,7 @@ export function ProductionPage() {
 
   // Handle Ad-hoc single issue save
   async function handleSaveAdhoc() {
+    if (!canCreate) return;
     setError(null);
     const qty = parseFloat(adhocForm.quantity) || 0;
     if (qty <= 0) {
@@ -468,7 +504,7 @@ export function ProductionPage() {
 
   // Handle delete usage record
   async function handleDeleteUsage() {
-    if (!deleteUsageId) return;
+    if (!deleteUsageId || !canDelete) return;
     const rec = records.find((r) => r.id === deleteUsageId);
     if (rec) {
       await supabase.from('stock_movements').insert({
@@ -498,46 +534,72 @@ export function ProductionPage() {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button
+          {canEdit && <Button
             variant="outline"
             onClick={() => openRecipeEditor(currentRecipe || undefined)}
           >
             <Settings size={16} /> Recipe Criteria
-          </Button>
-          <Button
+          </Button>}
+          {canCreate && <Button
             onClick={openLoadBatch}
             disabled={!recipeStockCalculations || recipeStockCalculations.maxPossibleBatches === 0}
             className="bg-emerald-600 hover:bg-emerald-700 text-white"
           >
             <Play size={16} /> Load Casting Batch
-          </Button>
+          </Button>}
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-2">
+      <div className="flex items-center gap-2 border-b border-slate-200 pb-2 overflow-x-auto">
+        <button
+          onClick={() => setActiveTab('costing_sheet')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
+            activeTab === 'costing_sheet'
+              ? 'bg-emerald-800 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <FileSpreadsheet size={16} />
+          <span>Casting Billet Costing Sheet</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-700 text-white font-bold">Image 1</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('mix_matrix')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
+            activeTab === 'mix_matrix'
+              ? 'bg-indigo-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Layers size={16} />
+          <span>Scrap Mix & Stock Availability Matrix</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-800 text-white font-bold">Image 2</span>
+        </button>
+
         <button
           onClick={() => setActiveTab('batches')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
             activeTab === 'batches'
               ? 'bg-slate-900 text-white shadow-sm'
               : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
-          <Layers size={16} />
-          <span>Casting Batch Manager & Stock Sufficiency</span>
+          <Factory size={16} />
+          <span>Furnace Batch Manager</span>
         </button>
 
         <button
           onClick={() => setActiveTab('analytics')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
             activeTab === 'analytics'
               ? 'bg-slate-900 text-white shadow-sm'
               : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
           <PieIcon size={16} />
-          <span>Analytical View & Consumption Chart</span>
+          <span>Analytical Charts</span>
           <span className="ml-1 text-xs px-2 py-0.5 rounded-full bg-slate-700 text-slate-200">
             {records.length} logs
           </span>
@@ -545,7 +607,7 @@ export function ProductionPage() {
 
         <button
           onClick={() => setActiveTab('adhoc')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
             activeTab === 'adhoc'
               ? 'bg-slate-900 text-white shadow-sm'
               : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -555,6 +617,21 @@ export function ProductionPage() {
           <span>Single Scrap Issue</span>
         </button>
       </div>
+
+      {/* TAB 1: EXECUTIVE CASTING BILLET COSTING SHEET (IMAGE 1) */}
+      {activeTab === 'costing_sheet' && (
+        <BilletCostingSheet stockSummary={stockSummary} cableAverageCost={cableAverageCost} />
+      )}
+
+      {/* TAB 2: BILLET SCRAP MIX & STOCK AVAILABILITY MATRIX (IMAGE 2) */}
+      {activeTab === 'mix_matrix' && (
+        <ScrapMixMatrix
+          stockSummary={stockSummary}
+          onExecuteBatch={canCreate ? () => {
+            openLoadBatch();
+          } : undefined}
+        />
+      )}
 
       {/* TAB 1: BATCH CASTING & STOCK CALCULATOR */}
       {activeTab === 'batches' && (
@@ -576,9 +653,9 @@ export function ProductionPage() {
               </Select>
             </div>
 
-            <Button variant="outline" size="sm" onClick={() => openRecipeEditor()}>
+            {canCreate && <Button variant="outline" size="sm" onClick={() => openRecipeEditor()}>
               <Plus size={15} /> Create New Recipe
-            </Button>
+            </Button>}
           </div>
 
           {/* Key Batch Metrics Grid */}
@@ -636,12 +713,12 @@ export function ProductionPage() {
 
               <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
                 <span>Total Formula Mix: <strong>100%</strong></span>
-                <button
+                {canEdit && <button
                   onClick={() => openRecipeEditor(currentRecipe || undefined)}
                   className="text-blue-600 hover:text-blue-700 font-medium"
                 >
                   Edit recipe criteria
-                </button>
+                </button>}
               </div>
             </Card>
 
@@ -724,14 +801,14 @@ export function ProductionPage() {
                       </span>
                     </div>
 
-                    <Button
+                    {canCreate && <Button
                       size="sm"
                       onClick={openLoadBatch}
                       disabled={recipeStockCalculations.maxPossibleBatches === 0}
                       className="h-7 text-xs bg-emerald-600 text-white"
                     >
                       Load {recipeStockCalculations.maxPossibleBatches} Available Batches
-                    </Button>
+                    </Button>}
                   </div>
                 )}
               </Card>
@@ -887,13 +964,13 @@ export function ProductionPage() {
                         <td className="px-3 py-2.5 text-slate-700 text-xs">{r.reference || '-'}</td>
                         <td className="px-3 py-2.5 text-slate-500 text-xs">{r.notes || '-'}</td>
                         <td className="px-3 py-2.5 text-center">
-                          <button
+                          {canDelete && <button
                             onClick={() => setDeleteUsageId(r.id)}
                             className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50"
                             title="Reverse usage"
                           >
                             <Trash2 size={15} />
-                          </button>
+                          </button>}
                         </td>
                       </tr>
                     ))}
@@ -910,19 +987,19 @@ export function ProductionPage() {
         <Card
           title="Manual / Ad-hoc Single Scrap Issue"
           subtitle="Directly issue a single scrap material to furnace or foundry outside of standard casting batches"
-          action={
+          action={canCreate ? (
             <Button onClick={() => { setError(null); setAdhocModalOpen(true); }}>
               <Plus size={16} /> Issue Scrap Item
             </Button>
-          }
+          ) : undefined}
         >
           <div className="py-6 text-center">
             <p className="text-sm text-slate-500 mb-3">
               Need to issue a single material (e.g. 50 kg of cable for trimming, or 100 kg of sheet)?
             </p>
-            <Button onClick={() => { setError(null); setAdhocModalOpen(true); }}>
+            {canCreate && <Button onClick={() => { setError(null); setAdhocModalOpen(true); }}>
               <Plus size={16} /> Record Single Scrap Issue
-            </Button>
+            </Button>}
           </div>
         </Card>
       )}
@@ -936,13 +1013,13 @@ export function ProductionPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setLoadBatchModalOpen(false)}>Cancel</Button>
-            <Button
+            {canCreate && <Button
               onClick={handleExecuteBatchLoading}
               disabled={saving || !recipeStockCalculations || recipeStockCalculations.maxPossibleBatches === 0}
               className="bg-emerald-600 hover:bg-emerald-700 text-white"
             >
               {saving ? <Spinner size={18} /> : 'Confirm & Deduct Stock'}
-            </Button>
+            </Button>}
           </>
         }
       >
@@ -1019,9 +1096,9 @@ export function ProductionPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setRecipeModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSaveRecipe} disabled={saving || !recipeForm.name}>
+            {(recipeForm.id ? canEdit : canCreate) && <Button onClick={handleSaveRecipe} disabled={saving || !recipeForm.name}>
               {saving ? <Spinner size={18} /> : 'Save Recipe'}
-            </Button>
+            </Button>}
           </>
         }
       >
@@ -1160,9 +1237,9 @@ export function ProductionPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setAdhocModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSaveAdhoc} disabled={saving || !adhocForm.quantity}>
+            {canCreate && <Button onClick={handleSaveAdhoc} disabled={saving || !adhocForm.quantity}>
               {saving ? <Spinner size={18} /> : 'Issue Scrap'}
-            </Button>
+            </Button>}
           </>
         }
       >
@@ -1215,7 +1292,7 @@ export function ProductionPage() {
 
       {/* Confirm Delete Usage */}
       <ConfirmDialog
-        open={!!deleteUsageId}
+        open={canDelete && !!deleteUsageId}
         title="Reverse Production Usage"
         message="Are you sure you want to reverse this production usage record? The consumed quantity will be credited back into available stock."
         onConfirm={handleDeleteUsage}

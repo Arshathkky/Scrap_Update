@@ -1,20 +1,26 @@
 import { useEffect, useState } from 'react';
-import { Boxes, ArrowDownCircle, ArrowUpCircle, Package, Plus, Sparkles, Factory } from 'lucide-react';
+import { Boxes, ArrowDownCircle, ArrowUpCircle, Package, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
-import { StockSummary, StockMovementWithRelations, ScrapItem } from '@/lib/types';
+import { StockSummary, StockMovementWithRelations, ScrapItem, TransactionWithRelations } from '@/lib/types';
 import { useAuth } from '@/context/AuthContext';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select, Textarea } from '@/components/ui/Form';
-import { Badge, EmptyState, Spinner } from '@/components/ui/Common';
+import { Badge, ConfirmDialog, EmptyState, Spinner } from '@/components/ui/Common';
 import { formatWeight, formatDateTime } from '@/lib/utils';
+import { hasPermission } from '@/lib/permissions';
 
 export function StockPage() {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
+  const canCreateStock = hasPermission(profile, 'stock', 'create');
+  const canDeleteStock = hasPermission(profile, 'stock', 'delete');
   const [summary, setSummary] = useState<StockSummary[]>([]);
   const [movements, setMovements] = useState<StockMovementWithRelations[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
+  const [completedLoads, setCompletedLoads] = useState<TransactionWithRelations[]>([]);
+  const [loadDetailsLoading, setLoadDetailsLoading] = useState(false);
+  const [loadDetailsError, setLoadDetailsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedItem, setSelectedItem] = useState<string | null>(null);
 
@@ -29,6 +35,9 @@ export function StockPage() {
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deleteMovementId, setDeleteMovementId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletingMovement, setDeletingMovement] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -49,11 +58,46 @@ export function StockPage() {
 
   useEffect(() => { load(); }, []);
 
+  useEffect(() => {
+    if (!selectedItem) {
+      setCompletedLoads([]);
+      setLoadDetailsError(null);
+      return;
+    }
+
+    let active = true;
+    async function loadItemLoads() {
+      setLoadDetailsLoading(true);
+      setLoadDetailsError(null);
+      const { data, error: detailsError } = await supabase
+        .from('stock_item_loads')
+        .select('*, transaction_items(*)')
+        .eq('scrap_item_id', selectedItem);
+      if (!active) return;
+      if (detailsError) {
+        setLoadDetailsError(detailsError.message);
+        setCompletedLoads([]);
+      } else {
+        setCompletedLoads((data ?? []) as unknown as TransactionWithRelations[]);
+      }
+      setLoadDetailsLoading(false);
+    }
+
+    loadItemLoads();
+    return () => { active = false; };
+  }, [selectedItem]);
+
   const filteredMovements = selectedItem
     ? movements.filter((m) => m.scrap_item_id === selectedItem)
     : movements;
+  const selectedLoadItems = selectedItem
+    ? completedLoads.flatMap((transaction) => (transaction.transaction_items ?? [])
+      .filter((item) => item.scrap_item_id === selectedItem)
+      .map((item) => ({ transaction, item })))
+    : [];
 
   function openInternalModal() {
+    if (!canCreateStock) return;
     setError(null);
     setInternalForm({
       scrap_item_id: scrapItems[0]?.id || '',
@@ -66,6 +110,7 @@ export function StockPage() {
   }
 
   async function handleSaveInternalScrap() {
+    if (!canCreateStock) return;
     setError(null);
     const qty = parseFloat(internalForm.quantity) || 0;
     if (qty <= 0) {
@@ -99,6 +144,27 @@ export function StockPage() {
     load();
   }
 
+  async function handleDeleteStockMovement() {
+    if (!deleteMovementId || !canDeleteStock || deletingMovement) return;
+    setDeletingMovement(true);
+    setDeleteError(null);
+
+    const { error: deleteErr } = await supabase
+      .from('stock_movements')
+      .delete()
+      .eq('id', deleteMovementId);
+
+    if (deleteErr) {
+      setDeleteError(`Could not delete stock movement: ${deleteErr.message}`);
+      setDeletingMovement(false);
+      return;
+    }
+
+    setDeleteMovementId(null);
+    setDeletingMovement(false);
+    load();
+  }
+
   if (loading) return <div className="py-20"><Spinner size={32} /></div>;
 
   return (
@@ -108,13 +174,13 @@ export function StockPage() {
         <div>
           <h2 className="text-xl font-bold text-slate-900">Stock Inventory & Movements</h2>
           <p className="text-sm text-slate-500">
-            Current scrap warehouse inventory with inward purchases, internal generation, and production consumption.
+            Current available stock includes provisional load weights until final weighing confirms each load.
           </p>
         </div>
 
-        <Button onClick={openInternalModal} className="bg-purple-600 hover:bg-purple-700 text-white">
+        {canCreateStock && <Button onClick={openInternalModal} className="bg-purple-600 hover:bg-purple-700 text-white">
           <Sparkles size={16} /> Add Internal Scrap (No Purchase)
-        </Button>
+        </Button>}
       </div>
 
       {/* Stock summary cards */}
@@ -124,9 +190,9 @@ export function StockPage() {
             icon={<Boxes size={40} />}
             title="No stock data yet"
             description="Stock will appear here once transactions are completed or internal scrap is added"
-            action={
+            action={canCreateStock ? (
               <Button onClick={openInternalModal}><Plus size={16} /> Add Internal Scrap</Button>
-            }
+            ) : undefined}
           />
         </Card>
       ) : (
@@ -160,11 +226,72 @@ export function StockPage() {
                       <span className="text-emerald-700 font-medium">Total In: {formatWeight(Number(item.total_inward))}</span>
                       <span className="text-red-600 font-medium">Total Out: {formatWeight(Number(item.total_outward))}</span>
                     </div>
+                    <div className="flex justify-between text-xs text-amber-700 font-medium">
+                      <span>Buffer stock (unconfirmed)</span>
+                      <span>{formatWeight(Number(item.buffer_stock) || 0)}</span>
+                    </div>
                   </div>
                 </div>
               );
             })}
           </div>
+
+          {selectedItem && (
+            <Card
+              title={`Completed Loads: ${summary.find((item) => item.scrap_item_id === selectedItem)?.scrap_item_name ?? 'Selected item'}`}
+              subtitle="All completed load entries for this scrap item, including scale weights and costs."
+            >
+              {loadDetailsLoading ? (
+                <div className="py-8 flex justify-center"><Spinner size={24} /></div>
+              ) : loadDetailsError ? (
+                <p className="py-6 text-center text-sm text-red-600">{loadDetailsError}</p>
+              ) : selectedLoadItems.length === 0 ? (
+                <p className="py-6 text-center text-sm text-slate-400">No completed loads contain this item.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-left text-slate-600">
+                        <th className="px-3 py-2">Load / Date</th>
+                        <th className="px-3 py-2">Supplier</th>
+                        <th className="px-3 py-2 text-right">Stated (kg)</th>
+                        <th className="px-3 py-2 text-right">Final (kg)</th>
+                        <th className="px-3 py-2 text-right">Dust (kg)</th>
+                        <th className="px-3 py-2 text-right">Short (kg)</th>
+                        <th className="px-3 py-2 text-right">Return (kg)</th>
+                        <th className="px-3 py-2 text-right">Stocked (kg)</th>
+                        <th className="px-3 py-2 text-right">Cost incl. hire</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {selectedLoadItems.map(({ transaction, item }, index) => (
+                        <tr key={`${transaction.id}-${item.id || index}`} className="hover:bg-slate-50">
+                          <td className="px-3 py-2 font-semibold text-slate-900">
+                            {transaction.transaction_number}
+                            <span className="block font-normal text-slate-500">{formatDateTime(transaction.created_at)}</span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-700">{transaction.suppliers?.name ?? '-'}</td>
+                          <td className="px-3 py-2 text-right">{formatWeight(Number(item.supplier_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right">{formatWeight(Number(item.final_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right">{formatWeight(Number(item.dust_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right">{formatWeight(Number(item.short_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right">{formatWeight(Number(item.return_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right font-bold text-emerald-700">{formatWeight(Number(item.payable_weight) || 0)}</td>
+                          <td className="px-3 py-2 text-right font-medium">
+                            {(Number(item.amount) + Number(item.hire_cost_share || 0)).toLocaleString('en-LK', {
+                              style: 'currency',
+                              currency: 'LKR',
+                              maximumFractionDigits: 2,
+                            })}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+          )}
 
           {/* Stock movements ledger */}
           <Card
@@ -176,6 +303,7 @@ export function StockPage() {
               </button>
             )}
           >
+            {deleteError && <p role="alert" className="mb-3 text-sm text-red-600">{deleteError}</p>}
             {filteredMovements.length === 0 ? (
               <div className="py-10 text-center">
                 <p className="text-sm text-slate-400">No stock movements yet</p>
@@ -190,11 +318,13 @@ export function StockPage() {
                       <th className="px-4 py-3">Type</th>
                       <th className="px-4 py-3 text-right">Quantity</th>
                       <th className="px-4 py-3">Source & Reference</th>
+                      {canDeleteStock && <th className="px-4 py-3 text-right">Actions</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredMovements.map((m) => {
                       const isInternal = (m.reference || '').startsWith('Internal:');
+                      const isBuffer = (m.reference || '').startsWith('Buffer Stock:');
 
                       return (
                         <tr key={m.id} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors">
@@ -202,7 +332,11 @@ export function StockPage() {
                           <td className="px-4 py-3 font-semibold text-slate-900">{m.scrap_items?.name ?? '-'}</td>
                           <td className="px-4 py-3">
                             {m.type === 'inward' ? (
-                              isInternal ? (
+                              isBuffer ? (
+                                <span className="inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                                  <Package size={11} className="mr-1" /> Buffer Stock
+                                </span>
+                              ) : isInternal ? (
                                 <span className="inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
                                   <Sparkles size={11} className="mr-1" /> Internal Inward
                                 </span>
@@ -225,6 +359,22 @@ export function StockPage() {
                           <td className="px-4 py-3 text-slate-600 text-xs">
                             {m.reference ?? (m.transactions ? `Load #${m.transactions.transaction_number}` : '-')}
                           </td>
+                          {canDeleteStock && (
+                            <td className="px-4 py-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteError(null);
+                                  setDeleteMovementId(m.id);
+                                }}
+                                title="Delete stock movement"
+                                aria-label={`Delete ${m.scrap_items?.name ?? ''} stock movement`}
+                                className="p-1.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            </td>
+                          )}
                         </tr>
                       );
                     })}
@@ -245,9 +395,9 @@ export function StockPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setInternalModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSaveInternalScrap} disabled={saving || !internalForm.quantity}>
+            {canCreateStock && <Button onClick={handleSaveInternalScrap} disabled={saving || !internalForm.quantity}>
               {saving ? <Spinner size={18} /> : 'Add Stock Inward'}
-            </Button>
+            </Button>}
           </>
         }
       >
@@ -309,6 +459,17 @@ export function StockPage() {
           {error && <p className="text-xs text-red-600 font-medium">{error}</p>}
         </div>
       </Modal>
+      <ConfirmDialog
+        open={canDeleteStock && !!deleteMovementId}
+        title="Delete stock movement?"
+        message="This will remove the selected ledger entry and recalculate available stock. This action cannot be undone."
+        onConfirm={handleDeleteStockMovement}
+        onCancel={() => {
+          setDeleteMovementId(null);
+          setDeleteError(null);
+        }}
+        confirmLabel={deletingMovement ? 'Deleting...' : 'Delete Stock Movement'}
+      />
     </div>
   );
 }

@@ -1,9 +1,9 @@
 import type { TransactionStatus, UserRole, VehicleType, VehicleSource } from '@/lib/types';
 
 export function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat('en-IN', {
+  return new Intl.NumberFormat('en-LK', {
     style: 'currency',
-    currency: 'INR',
+    currency: 'LKR',
     maximumFractionDigits: 2,
   }).format(amount);
 }
@@ -75,11 +75,9 @@ export const VEHICLE_SOURCE_LABELS: Record<VehicleSource, string> = {
   none: 'No Vehicle',
 };
 
+// Streamlined Status Flow (omitting vehicle_arranged & in_transit as requested)
 export const STATUS_FLOW: TransactionStatus[] = [
   'request_received',
-  'vehicle_arranged',
-  'in_transit',
-  'collected',
   'first_weighing',
   'second_weighing',
   'finalizing',

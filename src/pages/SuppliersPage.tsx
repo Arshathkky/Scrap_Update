@@ -8,8 +8,14 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Textarea } from '@/components/ui/Form';
 import { EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { formatDate } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 
 export function SuppliersPage() {
+  const { profile } = useAuth();
+  const canCreate = hasPermission(profile, 'suppliers', 'create');
+  const canEdit = hasPermission(profile, 'suppliers', 'edit');
+  const canDelete = hasPermission(profile, 'suppliers', 'delete');
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -28,12 +34,14 @@ export function SuppliersPage() {
   useEffect(() => { load(); }, []);
 
   function openAdd() {
+    if (!canCreate) return;
     setEditing(null);
     setForm({ name: '', phone: '', address: '', gst_number: '', notes: '' });
     setModalOpen(true);
   }
 
   function openEdit(s: Supplier) {
+    if (!canEdit) return;
     setEditing(s);
     setForm({
       name: s.name,
@@ -46,6 +54,7 @@ export function SuppliersPage() {
   }
 
   async function handleSave() {
+    if (editing ? !canEdit : !canCreate) return;
     setSaving(true);
     if (editing) {
       await supabase.from('suppliers').update(form).eq('id', editing.id);
@@ -58,7 +67,7 @@ export function SuppliersPage() {
   }
 
   async function handleDelete() {
-    if (!deleteId) return;
+    if (!deleteId || !canDelete) return;
     await supabase.from('suppliers').delete().eq('id', deleteId);
     setDeleteId(null);
     load();
@@ -70,9 +79,7 @@ export function SuppliersPage() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-500">{suppliers.length} suppliers registered</p>
-        <Button onClick={openAdd}>
-          <Plus size={18} /> Add Supplier
-        </Button>
+        {canCreate && <Button onClick={openAdd}><Plus size={18} /> Add Supplier</Button>}
       </div>
 
       {suppliers.length === 0 ? (
@@ -81,7 +88,7 @@ export function SuppliersPage() {
             icon={<Users size={40} />}
             title="No suppliers yet"
             description="Add suppliers who provide scrap to start tracking transactions"
-            action={<Button onClick={openAdd}><Plus size={18} /> Add Supplier</Button>}
+            action={canCreate ? <Button onClick={openAdd}><Plus size={18} /> Add Supplier</Button> : undefined}
           />
         </Card>
       ) : (
@@ -99,14 +106,12 @@ export function SuppliersPage() {
                       <p className="text-xs text-slate-400">Added {formatDate(s.created_at)}</p>
                     </div>
                   </div>
-                  <div className="flex gap-1">
-                    <button onClick={() => openEdit(s)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors">
-                      <Pencil size={16} />
-                    </button>
-                    <button onClick={() => setDeleteId(s.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors">
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
+                  {(canEdit || canDelete) && (
+                    <div className="flex gap-1">
+                      {canEdit && <button onClick={() => openEdit(s)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"><Pencil size={16} /></button>}
+                      {canDelete && <button onClick={() => setDeleteId(s.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"><Trash2 size={16} /></button>}
+                    </div>
+                  )}
                 </div>
                 <div className="mt-4 space-y-2">
                   {s.phone && (
@@ -144,7 +149,7 @@ export function SuppliersPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>
+            {(editing ? canEdit : canCreate) && <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>}
           </>
         }
       >
@@ -168,7 +173,7 @@ export function SuppliersPage() {
       </Modal>
 
       <ConfirmDialog
-        open={!!deleteId}
+        open={canDelete && !!deleteId}
         title="Delete Supplier"
         message="Are you sure you want to delete this supplier? This cannot be undone."
         onConfirm={handleDelete}

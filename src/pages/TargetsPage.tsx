@@ -8,6 +8,8 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select, Textarea } from '@/components/ui/Form';
 import { EmptyState, Spinner, ConfirmDialog, Badge } from '@/components/ui/Common';
 import { formatWeight, formatDate, formatCurrency } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 
 interface ContributingLoadItem {
   scrap_item_id: string;
@@ -30,6 +32,10 @@ interface TargetMeta {
 }
 
 export function TargetsPage() {
+  const { profile } = useAuth();
+  const canCreate = hasPermission(profile, 'targets', 'create');
+  const canEdit = hasPermission(profile, 'targets', 'edit');
+  const canDelete = hasPermission(profile, 'targets', 'delete');
   const [targets, setTargets] = useState<SupplierTargetWithSupplier[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
@@ -173,6 +179,7 @@ export function TargetsPage() {
   }, [targets, loadItems]);
 
   function openAdd() {
+    if (!canCreate) return;
     setEditing(null);
     const now = new Date().toISOString().slice(0, 7);
     setForm({
@@ -188,6 +195,7 @@ export function TargetsPage() {
   }
 
   function openEdit(t: SupplierTargetWithSupplier) {
+    if (!canEdit) return;
     setEditing(t);
     setForm({
       supplier_id: t.supplier_id,
@@ -202,6 +210,7 @@ export function TargetsPage() {
   }
 
   async function handleSave() {
+    if (editing ? !canEdit : !canCreate) return;
     setSaving(true);
     const periodDate = form.period_month + '-01';
     const targetKg = parseFloat(form.target_kg) || 0;
@@ -255,6 +264,7 @@ export function TargetsPage() {
   }
 
   async function togglePaymentStatus(t: SupplierTargetWithSupplier) {
+    if (!canEdit) return;
     const nextStatus = t.payment_status === 'paid' ? 'pending' : 'paid';
     
     // Attempt update with column
@@ -275,7 +285,7 @@ export function TargetsPage() {
   }
 
   async function handleDelete() {
-    if (!deleteId) return;
+    if (!deleteId || !canDelete) return;
     await supabase.from('supplier_targets').delete().eq('id', deleteId);
     setDeleteId(null);
     load();
@@ -296,9 +306,7 @@ export function TargetsPage() {
             Set and track performance targets per scrap item. Deliveries track by Load Number with automated target payouts.
           </p>
         </div>
-        <Button onClick={openAdd}>
-          <Plus size={18} /> Set Item Target
-        </Button>
+        {canCreate && <Button onClick={openAdd}><Plus size={18} /> Set Item Target</Button>}
       </div>
 
       {targets.length === 0 ? (
@@ -307,7 +315,7 @@ export function TargetsPage() {
             icon={<Target size={40} />}
             title="No supplier targets set"
             description="Set monthly targets for suppliers on specific scrap items (e.g. Profile, Sheet) with target payout rates"
-            action={<Button onClick={openAdd}><Plus size={18} /> Set Item Target</Button>}
+            action={canCreate ? <Button onClick={openAdd}><Plus size={18} /> Set Item Target</Button> : undefined}
           />
         </Card>
       ) : (
@@ -348,14 +356,12 @@ export function TargetsPage() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1">
-                      <button onClick={() => openEdit(t)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors">
-                        <Pencil size={16} />
-                      </button>
-                      <button onClick={() => setDeleteId(t.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors">
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
+                    {(canEdit || canDelete) && (
+                      <div className="flex items-center gap-1">
+                        {canEdit && <button onClick={() => openEdit(t)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"><Pencil size={16} /></button>}
+                        {canDelete && <button onClick={() => setDeleteId(t.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"><Trash2 size={16} /></button>}
+                      </div>
+                    )}
                   </div>
 
                   {/* Target Weights and Progress */}
@@ -414,14 +420,14 @@ export function TargetsPage() {
                           <Badge className={t.payment_status === 'paid' ? 'bg-emerald-500 text-white' : 'bg-amber-500 text-slate-900'}>
                             {t.payment_status === 'paid' ? 'Paid' : 'Pending Payout'}
                           </Badge>
-                          <Button
+                          {canEdit && <Button
                             size="sm"
                             variant={t.payment_status === 'paid' ? 'outline' : 'secondary'}
                             onClick={() => togglePaymentStatus(t)}
                             className="text-xs h-7 py-0"
                           >
                             {t.payment_status === 'paid' ? 'Mark Pending' : 'Mark Paid'}
-                          </Button>
+                          </Button>}
                         </div>
                       )}
                     </div>
@@ -477,9 +483,9 @@ export function TargetsPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSave} disabled={saving || !form.supplier_id || !form.scrap_item_id}>
+            {(editing ? canEdit : canCreate) && <Button onClick={handleSave} disabled={saving || !form.supplier_id || !form.scrap_item_id}>
               {saving ? <Spinner size={18} /> : 'Save Target'}
-            </Button>
+            </Button>}
           </>
         }
       >
@@ -513,7 +519,7 @@ export function TargetsPage() {
               />
             </Field>
 
-            <Field label="Target Price / Incentive (₹/kg)" hint="Rate paid when supplier reaches target">
+            <Field label="Target Price / Incentive (LKR/kg)" hint="Rate paid when supplier reaches target">
               <Input
                 type="number"
                 step="0.01"
@@ -552,7 +558,7 @@ export function TargetsPage() {
       </Modal>
 
       <ConfirmDialog
-        open={!!deleteId}
+        open={canDelete && !!deleteId}
         title="Delete Target"
         message="Are you sure you want to delete this supplier target? This cannot be undone."
         onConfirm={handleDelete}

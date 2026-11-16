@@ -8,8 +8,14 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { formatCurrency } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 
 export function ScrapItemsPage() {
+  const { profile } = useAuth();
+  const canCreate = hasPermission(profile, 'scrap-items', 'create');
+  const canEdit = hasPermission(profile, 'scrap-items', 'edit');
+  const canDelete = hasPermission(profile, 'scrap-items', 'delete');
   const [items, setItems] = useState<ScrapItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -28,18 +34,21 @@ export function ScrapItemsPage() {
   useEffect(() => { load(); }, []);
 
   function openAdd() {
+    if (!canCreate) return;
     setEditing(null);
     setForm({ name: '', price_per_kg: '0', is_active: true });
     setModalOpen(true);
   }
 
   function openEdit(item: ScrapItem) {
+    if (!canEdit) return;
     setEditing(item);
     setForm({ name: item.name, price_per_kg: String(item.price_per_kg), is_active: item.is_active });
     setModalOpen(true);
   }
 
   async function handleSave() {
+    if (editing ? !canEdit : !canCreate) return;
     setSaving(true);
     const payload = { name: form.name, price_per_kg: parseFloat(form.price_per_kg) || 0, is_active: form.is_active };
     if (editing) {
@@ -53,7 +62,7 @@ export function ScrapItemsPage() {
   }
 
   async function handleDelete() {
-    if (!deleteId) return;
+    if (!deleteId || !canDelete) return;
     await supabase.from('scrap_items').delete().eq('id', deleteId);
     setDeleteId(null);
     load();
@@ -65,7 +74,7 @@ export function ScrapItemsPage() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-500">{items.length} scrap items</p>
-        <Button onClick={openAdd}><Plus size={18} /> Add Scrap Item</Button>
+        {canCreate && <Button onClick={openAdd}><Plus size={18} /> Add Scrap Item</Button>}
       </div>
 
       {items.length === 0 ? (
@@ -74,7 +83,7 @@ export function ScrapItemsPage() {
             icon={<Package size={40} />}
             title="No scrap items yet"
             description="Add scrap types like Profile, Sheet, Concrete Cube, Bus Plate, Cable, etc."
-            action={<Button onClick={openAdd}><Plus size={18} /> Add Scrap Item</Button>}
+            action={canCreate ? <Button onClick={openAdd}><Plus size={18} /> Add Scrap Item</Button> : undefined}
           />
         </Card>
       ) : (
@@ -108,12 +117,8 @@ export function ScrapItemsPage() {
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex justify-end gap-1">
-                        <button onClick={() => openEdit(item)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors">
-                          <Pencil size={16} />
-                        </button>
-                        <button onClick={() => setDeleteId(item.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors">
-                          <Trash2 size={16} />
-                        </button>
+                        {canEdit && <button onClick={() => openEdit(item)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"><Pencil size={16} /></button>}
+                        {canDelete && <button onClick={() => setDeleteId(item.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"><Trash2 size={16} /></button>}
                       </div>
                     </td>
                   </tr>
@@ -131,7 +136,7 @@ export function ScrapItemsPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>
+            {(editing ? canEdit : canCreate) && <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>}
           </>
         }
       >
@@ -152,7 +157,7 @@ export function ScrapItemsPage() {
       </Modal>
 
       <ConfirmDialog
-        open={!!deleteId}
+        open={canDelete && !!deleteId}
         title="Delete Scrap Item"
         message="Are you sure you want to delete this scrap item?"
         onConfirm={handleDelete}

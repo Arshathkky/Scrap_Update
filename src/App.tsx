@@ -11,7 +11,9 @@ import { VehiclesPage } from '@/pages/VehiclesPage';
 import { StockPage } from '@/pages/StockPage';
 import { ProductionPage } from '@/pages/ProductionPage';
 import { TargetsPage } from '@/pages/TargetsPage';
+import { UserManagementPage } from '@/pages/UserManagementPage';
 import { Spinner } from '@/components/ui/Common';
+import { hasPermission } from '@/lib/permissions';
 
 function AppContent() {
   const { user, profile, loading } = useAuth();
@@ -39,11 +41,15 @@ function AppContent() {
     stock: <StockPage />,
     production: <ProductionPage />,
     targets: <TargetsPage />,
+    users: <UserManagementPage />,
   };
+  const pageContent = hasPermission(profile, page, 'view')
+    ? pages[page]
+    : <div className="p-8 text-center text-slate-500">You do not have permission to view this section.</div>;
 
   return (
     <Layout currentPage={page} onNavigate={setPage}>
-      {pages[page]}
+      {pageContent}
     </Layout>
   );
 }

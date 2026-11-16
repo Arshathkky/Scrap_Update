@@ -8,8 +8,14 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { VEHICLE_TYPE_LABELS, formatCurrency } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 
 export function VehiclesPage() {
+  const { profile } = useAuth();
+  const canCreate = hasPermission(profile, 'vehicles', 'create');
+  const canEdit = hasPermission(profile, 'vehicles', 'edit');
+  const canDelete = hasPermission(profile, 'vehicles', 'delete');
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -28,12 +34,14 @@ export function VehiclesPage() {
   useEffect(() => { load(); }, []);
 
   function openAdd() {
+    if (!canCreate) return;
     setEditing(null);
     setForm({ vehicle_number: '', driver_name: '', driver_phone: '', type: 'owned', hire_cost: '' });
     setModalOpen(true);
   }
 
   function openEdit(v: Vehicle) {
+    if (!canEdit) return;
     setEditing(v);
     setForm({
       vehicle_number: v.vehicle_number,
@@ -46,6 +54,7 @@ export function VehiclesPage() {
   }
 
   async function handleSave() {
+    if (editing ? !canEdit : !canCreate) return;
     setSaving(true);
     const payload = {
       vehicle_number: form.vehicle_number,
@@ -65,7 +74,7 @@ export function VehiclesPage() {
   }
 
   async function handleDelete() {
-    if (!deleteId) return;
+    if (!deleteId || !canDelete) return;
     await supabase.from('vehicles').delete().eq('id', deleteId);
     setDeleteId(null);
     load();
@@ -83,7 +92,7 @@ export function VehiclesPage() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-500">{vehicles.length} vehicles</p>
-        <Button onClick={openAdd}><Plus size={18} /> Add Vehicle</Button>
+        {canCreate && <Button onClick={openAdd}><Plus size={18} /> Add Vehicle</Button>}
       </div>
 
       {vehicles.length === 0 ? (
@@ -92,7 +101,7 @@ export function VehiclesPage() {
             icon={<Truck size={40} />}
             title="No vehicles yet"
             description="Add owned, hired, or supplier vehicles used for scrap collection"
-            action={<Button onClick={openAdd}><Plus size={18} /> Add Vehicle</Button>}
+            action={canCreate ? <Button onClick={openAdd}><Plus size={18} /> Add Vehicle</Button> : undefined}
           />
         </Card>
       ) : (
@@ -110,14 +119,12 @@ export function VehiclesPage() {
                       <Badge className={`mt-1 ${typeBadgeColors[v.type]}`}>{VEHICLE_TYPE_LABELS[v.type]}</Badge>
                     </div>
                   </div>
-                  <div className="flex gap-1">
-                    <button onClick={() => openEdit(v)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors">
-                      <Pencil size={16} />
-                    </button>
-                    <button onClick={() => setDeleteId(v.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors">
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
+                  {(canEdit || canDelete) && (
+                    <div className="flex gap-1">
+                      {canEdit && <button onClick={() => openEdit(v)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"><Pencil size={16} /></button>}
+                      {canDelete && <button onClick={() => setDeleteId(v.id)} className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"><Trash2 size={16} /></button>}
+                    </div>
+                  )}
                 </div>
                 <div className="mt-4 space-y-1.5 text-sm">
                   {v.driver_name && <p className="text-slate-600">Driver: <span className="text-slate-900 font-medium">{v.driver_name}</span></p>}
@@ -129,7 +136,7 @@ export function VehiclesPage() {
                         <span className="text-amber-700 font-semibold">{formatCurrency(Number(v.hire_cost))}</span>
                       </p>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Applied when load weight ≥ 5,500 kg (Loads &lt; 5,500 kg charged at ₹15/kg)
+                        Applied when load weight ≥ 5,500 kg (Loads &lt; 5,500 kg charged at LKR 15/kg)
                       </p>
                     </div>
                   )}
@@ -147,7 +154,7 @@ export function VehiclesPage() {
         footer={
           <>
             <Button variant="outline" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>
+            {(editing ? canEdit : canCreate) && <Button onClick={handleSave} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save'}</Button>}
           </>
         }
       >
@@ -170,8 +177,8 @@ export function VehiclesPage() {
           </Field>
           {form.type === 'hired' && (
             <Field
-              label="Unique Hire Rate (INR)"
-              hint="Fixed unique rate applied when net load weight is 5,500 kg or greater (Loads < 5,500 kg auto-calculate at ₹15 per kg)"
+              label="Unique Hire Rate (LKR)"
+              hint="Fixed unique rate applied when net load weight is 5,500 kg or greater (Loads < 5,500 kg auto-calculate at LKR 15 per kg)"
             >
               <Input type="number" step="0.01" value={form.hire_cost} onChange={(e) => setForm({ ...form, hire_cost: e.target.value })} placeholder="e.g. 85000.00" />
             </Field>
@@ -180,7 +187,7 @@ export function VehiclesPage() {
       </Modal>
 
       <ConfirmDialog
-        open={!!deleteId}
+        open={canDelete && !!deleteId}
         title="Delete Vehicle"
         message="Are you sure you want to delete this vehicle?"
         onConfirm={handleDelete}

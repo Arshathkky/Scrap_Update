@@ -3,6 +3,8 @@ import { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import { Profile, UserRole } from '@/lib/types';
 
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+
 interface AuthContextType {
   user: User | null;
   profile: Profile | null;
@@ -23,24 +25,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const fetchProfile = useCallback(async (userId: string) => {
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .maybeSingle();
-    if (error) {
-      console.error('Error fetching profile:', error);
+    const token = localStorage.getItem('scrap_jwt_token');
+    if (!token) {
+      setProfile(null);
       return;
     }
-    setProfile(data as Profile | null);
+
+    try {
+      const res = await fetch(`${API_BASE}/auth/me`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      const json = await res.json().catch(() => null);
+
+      if (!res.ok) {
+        console.error('Error fetching profile:', json?.error || res.statusText);
+        setProfile(null);
+        return;
+      }
+
+      const profileData = json?.user;
+      if (!profileData) {
+        setProfile(null);
+        return;
+      }
+
+      setProfile({
+        id: profileData.id,
+        email: profileData.email,
+        full_name: profileData.full_name,
+        role: profileData.role,
+        permissions: Array.isArray(profileData.permissions) ? profileData.permissions : [],
+        created_at: profileData.created_at || new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('Failed to load profile:', error);
+      setProfile(null);
+    }
   }, []);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id).finally(() => setLoading(false));
+      const safeSession = (session as Session | null) ?? null;
+      setSession(safeSession);
+      setUser((safeSession?.user as User | null) ?? null);
+      if (safeSession?.user) {
+        fetchProfile(safeSession.user.id).finally(() => setLoading(false));
       } else {
         setLoading(false);
       }
@@ -48,10 +80,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
       (async () => {
-        setSession(session);
-        setUser(session?.user ?? null);
-        if (session?.user) {
-          await fetchProfile(session.user.id);
+        const safeSession = (session as Session | null) ?? null;
+        setSession(safeSession);
+        setUser((safeSession?.user as User | null) ?? null);
+        if (safeSession?.user) {
+          await fetchProfile(safeSession.user.id);
         } else {
           setProfile(null);
         }
@@ -68,10 +101,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (user) await fetchProfile(user.id);
   }, [user, fetchProfile]);
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    return { error: error?.message ?? null };
-  }, []);
+  const signIn = useCallback(
+    async (email: string, password: string) => {
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) return { error: error.message };
+
+      try {
+        const userId = data?.user?.id || JSON.parse(localStorage.getItem('scrap_mongo_auth_user') || '{}')?.id;
+        if (userId) {
+          await fetchProfile(userId);
+        }
+      } catch {
+        // ignore stale storage parsing issues
+      }
+
+      return { error: null };
+    },
+    [fetchProfile]
+  );
 
   const signUp = useCallback(
     async (email: string, password: string, fullName: string, role: UserRole) => {

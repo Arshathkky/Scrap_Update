@@ -16,9 +16,11 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select, Textarea } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { MultiPartWeighingModal } from '@/components/MultiPartWeighingModal';
+import { hasPermission } from '@/lib/permissions';
 import {
   Plus, ClipboardList, ArrowLeft, Truck, Scale, Package, DollarSign,
-  CheckCircle2, ChevronRight, Trash2, AlertCircle, Calculator, Sparkles, Check, CheckSquare, Square,
+  CheckCircle2, ChevronRight, Trash2, AlertCircle, Calculator, Sparkles,
+  Pencil, Check, X, ShieldAlert, Boxes, Target, Factory, ExternalLink,
 } from 'lucide-react';
 
 type View = 'list' | 'detail';
@@ -29,14 +31,21 @@ interface TransactionRow extends Transaction {
 }
 
 export function TransactionsPage() {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
+  const canCreate = hasPermission(profile, 'transactions', 'create');
   const [view, setView] = useState<View>('list');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [transactions, setTransactions] = useState<TransactionRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
-  const [createForm, setCreateForm] = useState({ supplier_id: '', vehicle_source: 'none' as VehicleSource, vehicle_id: '', notes: '' });
+  const [createForm, setCreateForm] = useState({
+    custom_name: '',
+    supplier_id: '',
+    vehicle_source: 'none' as VehicleSource,
+    vehicle_id: '',
+    notes: '',
+  });
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
@@ -48,7 +57,7 @@ export function TransactionsPage() {
     setLoading(true);
     const { data } = await supabase
       .from('transactions')
-      .select('*, suppliers(name), vehicles(vehicle_number, type, driver_name, hire_cost)')
+      .select('*, suppliers(name, phone, address, gst_number), vehicles(vehicle_number, type, driver_name, hire_cost)')
       .order('created_at', { ascending: false });
     setTransactions((data ?? []) as TransactionRow[]);
     setLoading(false);
@@ -73,47 +82,90 @@ export function TransactionsPage() {
   }, [transactions, statusFilter]);
 
   async function handleCreate() {
+    if (!canCreate) return;
     setSaving(true);
+    setCreateError(null);
+    const validItems = createItems.filter((row) => row.scrap_item_id && parseFloat(row.supplier_weight) > 0);
+
     const payload: Record<string, unknown> = {
       supplier_id: createForm.supplier_id,
       vehicle_source: createForm.vehicle_source,
       notes: createForm.notes || null,
       created_by: user?.id,
       status: 'request_received' as TransactionStatus,
+      transaction_items: validItems.map((row) => ({
+        scrap_item_id: row.scrap_item_id,
+        supplier_weight: parseFloat(row.supplier_weight),
+        price_per_kg: Number(scrapItems.find((item) => item.id === row.scrap_item_id)?.price_per_kg ?? 0),
+      })),
     };
+    if (createForm.custom_name.trim()) {
+      payload.transaction_number = createForm.custom_name.trim();
+    }
     if (createForm.vehicle_id) payload.vehicle_id = createForm.vehicle_id;
 
-    const { data, error } = await supabase.from('transactions').insert(payload).select('id').single();
-    if (error || !data) {
-      setSaving(false);
-      setCreateError('Could not create the load. Please try again.');
-      return;
-    }
-    if (createForm.vehicle_id || createForm.vehicle_source !== 'none') {
-      await supabase.from('transactions').update({ status: 'vehicle_arranged' }).eq('id', data.id);
-    }
-    const validItems = createItems.filter((r) => r.scrap_item_id && parseFloat(r.supplier_weight) > 0);
-    if (validItems.length > 0) {
-      const itemPayloads = validItems.map((r) => ({
-        transaction_id: data.id,
-        scrap_item_id: r.scrap_item_id,
-        supplier_weight: parseFloat(r.supplier_weight),
-        price_per_kg: Number(scrapItems.find((si) => si.id === r.scrap_item_id)?.price_per_kg ?? 0),
-      }));
-      const { error: itemsError } = await supabase.from('transaction_items').insert(itemPayloads);
-      if (itemsError) {
+    try {
+      const token = localStorage.getItem('scrap_jwt_token');
+      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:5000/api'}/query/transactions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        console.error('Create load failed:', json ?? res.statusText);
+        setCreateError(json?.error || 'Could not create the load. Please try again.');
         setSaving(false);
-        setCreateError('The load was created but its scrap items could not be saved. Open it to add them.');
-        loadList();
         return;
       }
+
+      const data = json;
+      if (validItems.length > 0) {
+        const bufferMovements = validItems.reduce<Array<Record<string, unknown>>>((movements, row) => {
+          const quantity = parseFloat(row.supplier_weight) || 0;
+          const existingMovement = movements.find((movement) => movement.scrap_item_id === row.scrap_item_id);
+          if (existingMovement) {
+            existingMovement.quantity = Number(existingMovement.quantity) + quantity;
+          } else {
+            movements.push({
+              scrap_item_id: row.scrap_item_id,
+              transaction_id: data.id,
+              type: 'inward',
+              quantity,
+              reference: `Buffer Stock: Load #${data.transaction_number} (initial declared weight)`,
+              created_by: user?.id,
+            });
+          }
+          return movements;
+        }, []);
+        const { error: stockError } = await supabase.from('stock_movements').insert(bufferMovements);
+        if (stockError) {
+          console.error('Create load buffer stock failed:', stockError);
+          setSaving(false);
+          setCreateOpen(false);
+          setCreateItems([]);
+          setCreateForm({ custom_name: '', supplier_id: '', vehicle_source: 'none', vehicle_id: '', notes: '' });
+          await loadList();
+          window.alert(`Load ${data.transaction_number} was created, but its buffer stock could not be recorded: ${stockError.message}`);
+          return;
+        }
+      }
+
+      setSaving(false);
+      setCreateOpen(false);
+      setCreateError(null);
+      setCreateItems([]);
+      setCreateForm({ custom_name: '', supplier_id: '', vehicle_source: 'none', vehicle_id: '', notes: '' });
+      loadList();
+    } catch (error) {
+      console.error('Unexpected load creation failure:', error);
+      setCreateError(error instanceof Error ? error.message : 'Could not create the load. Please try again.');
+      setSaving(false);
     }
-    setSaving(false);
-    setCreateOpen(false);
-    setCreateError(null);
-    setCreateItems([]);
-    setCreateForm({ supplier_id: '', vehicle_source: 'none', vehicle_id: '', notes: '' });
-    loadList();
   }
 
   function addCreateItem() {
@@ -129,7 +181,12 @@ export function TransactionsPage() {
   }
 
   if (view === 'detail' && selectedId) {
-    return <TransactionDetail transactionId={selectedId} onBack={() => { setView('list'); loadList(); }} />;
+    return (
+      <TransactionDetail
+        transactionId={selectedId}
+        onBack={() => { setView('list'); loadList(); }}
+      />
+    );
   }
 
   if (loading) return <div className="py-20"><Spinner size={32} /></div>;
@@ -138,26 +195,28 @@ export function TransactionsPage() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-48">
-            <option value="all">All Statuses</option>
-            {(Object.keys(STATUS_LABELS) as TransactionStatus[]).map((s) => (
+          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-52 font-medium">
+            <option value="all">All Stages ({transactions.length})</option>
+            {STATUS_FLOW.map((s) => (
               <option key={s} value={s}>{STATUS_LABELS[s]}</option>
             ))}
           </Select>
-          <span className="text-sm text-slate-500">{filtered.length} Loads</span>
+          <span className="text-xs text-slate-500 font-medium">
+            {filtered.length} Loads listed
+          </span>
         </div>
-        <Button onClick={() => { loadOptions(); setCreateOpen(true); }}>
+        {canCreate && <Button onClick={() => { loadOptions(); setCreateOpen(true); }}>
           <Plus size={18} /> New Load Request
-        </Button>
+        </Button>}
       </div>
 
       {filtered.length === 0 ? (
         <Card>
           <EmptyState
             icon={<ClipboardList size={40} />}
-            title="No loads recorded yet"
-            description="Create a collection load when a supplier requests scrap collection"
-            action={<Button onClick={() => { loadOptions(); setCreateOpen(true); }}><Plus size={18} /> New Load Request</Button>}
+            title="No collection loads found"
+            description="Create a collection load when a supplier sends scrap"
+            action={canCreate ? <Button onClick={() => { loadOptions(); setCreateOpen(true); }}><Plus size={18} /> New Load Request</Button> : undefined}
           />
         </Card>
       ) : (
@@ -165,23 +224,24 @@ export function TransactionsPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-slate-100 text-left">
-                  <th className="px-4 py-3 font-medium text-slate-500">Load Number</th>
-                  <th className="px-4 py-3 font-medium text-slate-500">Supplier</th>
-                  <th className="px-4 py-3 font-medium text-slate-500">Date</th>
-                  <th className="px-4 py-3 font-medium text-slate-500">Vehicle</th>
-                  <th className="px-4 py-3 font-medium text-slate-500 text-right">Net Weight</th>
-                  <th className="px-4 py-3 font-medium text-slate-500 text-right">Hire Cost</th>
-                  <th className="px-4 py-3 font-medium text-slate-500 text-right">Total Amount</th>
-                  <th className="px-4 py-3 font-medium text-slate-500">Status</th>
+                <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                  <th className="px-4 py-3">Load Name / Ref</th>
+                  <th className="px-4 py-3">Supplier</th>
+                  <th className="px-4 py-3">Date</th>
+                  <th className="px-4 py-3">Vehicle</th>
+                  <th className="px-4 py-3 text-right">Scale 1 Net Wt</th>
+                  <th className="px-4 py-3 text-right">Final Weighed</th>
+                  <th className="px-4 py-3 text-right">Transport Freight</th>
+                  <th className="px-4 py-3 text-right">Total Amount</th>
+                  <th className="px-4 py-3">Stage</th>
                   <th className="px-4 py-3"></th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-slate-100">
                 {filtered.map((tx) => (
                   <tr
                     key={tx.id}
-                    className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors cursor-pointer"
+                    className="hover:bg-slate-50/60 transition-colors cursor-pointer"
                     onClick={() => { setSelectedId(tx.id); setView('detail'); }}
                   >
                     <td className="px-4 py-3 font-bold text-slate-900 flex items-center gap-1.5">
@@ -189,18 +249,21 @@ export function TransactionsPage() {
                       <span>{tx.transaction_number}</span>
                     </td>
                     <td className="px-4 py-3 text-slate-700 font-medium">{tx.suppliers?.name ?? '-'}</td>
-                    <td className="px-4 py-3 text-slate-600">{formatDate(tx.request_date)}</td>
-                    <td className="px-4 py-3 text-slate-600">
+                    <td className="px-4 py-3 text-slate-500 text-xs">{formatDate(tx.request_date)}</td>
+                    <td className="px-4 py-3 text-slate-600 text-xs">
                       {tx.vehicles?.vehicle_number ?? VEHICLE_SOURCE_LABELS[tx.vehicle_source]}
                     </td>
                     <td className="px-4 py-3 text-right text-slate-700 font-medium">
-                      {tx.final_weight ? formatWeight(Number(tx.final_weight)) : (tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-')}
+                      {tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-bold text-slate-900">
+                      {tx.final_weight ? formatWeight(Number(tx.final_weight)) : '-'}
                     </td>
                     <td className="px-4 py-3 text-right text-amber-700 font-medium">
                       {tx.hire_cost ? formatCurrency(Number(tx.hire_cost)) : '-'}
                     </td>
                     <td className="px-4 py-3 text-right text-slate-900 font-bold">
-                      {tx.status === 'completed' || Number(tx.total_amount) > 0 ? formatCurrency(Number(tx.total_amount)) : '-'}
+                      {Number(tx.total_amount) > 0 ? formatCurrency(Number(tx.total_amount)) : '-'}
                     </td>
                     <td className="px-4 py-3">
                       <Badge className={STATUS_COLORS[tx.status]}>{STATUS_LABELS[tx.status]}</Badge>
@@ -221,17 +284,32 @@ export function TransactionsPage() {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="New Scrap Collection Load"
-        subtitle="Record the vehicle, supplier and scrap items for this load"
+        subtitle="Specify initial supplier scrap details and vehicle"
         footer={
           <>
             <Button variant="outline" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button onClick={handleCreate} disabled={saving || !createForm.supplier_id}>
+            {canCreate && <Button onClick={handleCreate} disabled={saving || !createForm.supplier_id}>
               {saving ? <Spinner size={18} /> : 'Create Load'}
-            </Button>
+            </Button>}
           </>
         }
       >
         <div className="space-y-4">
+          <Field label="Custom Load Name / Ref (optional)" hint="e.g. Load-5000-Profile-Nov15. Leave blank for auto number">
+            <Input
+              value={createForm.custom_name}
+              onChange={(e) => setCreateForm({ ...createForm, custom_name: e.target.value })}
+              placeholder="e.g. SCR-20261115-01 or Load-Profile-5T"
+            />
+          </Field>
+
+          <Field label="Supplier">
+            <Select value={createForm.supplier_id} onChange={(e) => setCreateForm({ ...createForm, supplier_id: e.target.value })}>
+              <option value="">Select supplier</option>
+              {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </Select>
+          </Field>
+
           <Field label="Vehicle Source">
             <Select value={createForm.vehicle_source} onChange={(e) => {
               const vs = e.target.value as VehicleSource;
@@ -243,6 +321,7 @@ export function TransactionsPage() {
               <option value="supplier">Supplier Vehicle</option>
             </Select>
           </Field>
+
           {createForm.vehicle_source !== 'none' && (
             <Field label="Select Vehicle">
               <Select value={createForm.vehicle_id} onChange={(e) => setCreateForm({ ...createForm, vehicle_id: e.target.value })}>
@@ -251,20 +330,15 @@ export function TransactionsPage() {
                   .filter((v) => createForm.vehicle_source === 'supplier' || v.type === createForm.vehicle_source)
                   .map((v) => (
                     <option key={v.id} value={v.id}>
-                      {v.vehicle_number} - {v.driver_name ?? 'No driver'} {v.type === 'hired' && v.hire_cost ? `(Unique Rate: ${formatCurrency(Number(v.hire_cost))})` : ''}
+                      {v.vehicle_number} - {v.driver_name ?? 'No driver'} {v.type === 'hired' && v.hire_cost ? `(Unique: ${formatCurrency(Number(v.hire_cost))})` : ''}
                     </option>
                   ))}
               </Select>
             </Field>
           )}
-          <Field label="Supplier">
-            <Select value={createForm.supplier_id} onChange={(e) => setCreateForm({ ...createForm, supplier_id: e.target.value })}>
-              <option value="">Select supplier</option>
-              {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </Select>
-          </Field>
+
           <div className="space-y-2">
-            <p className="text-sm font-medium text-slate-700">Initial Scrap Items (Supplier Claimed)</p>
+            <p className="text-xs font-semibold text-slate-700">Initial Stated Scrap Items (Supplier Declaration)</p>
             {createItems.map((row, idx) => (
               <div key={idx} className="flex items-center gap-2">
                 <Select value={row.scrap_item_id} onChange={(e) => updateCreateItem(idx, 'scrap_item_id', e.target.value)} className="flex-1">
@@ -277,9 +351,9 @@ export function TransactionsPage() {
                 </button>
               </div>
             ))}
-            <Button variant="outline" onClick={addCreateItem}><Plus size={18} /> Add Item</Button>
+            <Button variant="outline" size="sm" onClick={addCreateItem}><Plus size={16} /> Add Item</Button>
           </div>
-          {createError && <p className="text-sm text-red-600">{createError}</p>}
+          {createError && <p className="text-xs text-red-600">{createError}</p>}
           <Field label="Notes (optional)">
             <Textarea value={createForm.notes} onChange={(e) => setCreateForm({ ...createForm, notes: e.target.value })} placeholder="Any notes about this request" rows={2} />
           </Field>
@@ -290,12 +364,13 @@ export function TransactionsPage() {
 }
 
 // ============================================================================
-// TRANSACTION / LOAD DETAIL
+// LOAD DETAIL VIEW (TWO SCALES, COMPLETE TRACEABILITY, ROLE-LOCKED STAGES)
 // ============================================================================
 
 interface ItemEditorRow {
   id?: string;
   scrap_item_id: string;
+  scale2_weight: string;     // Scale 2 separated platform scale weight
   supplier_weight: string;
   final_weight: string;
   dust_weight: string;
@@ -308,22 +383,32 @@ interface ItemEditorRow {
 }
 
 function TransactionDetail({ transactionId, onBack }: { transactionId: string; onBack: () => void }) {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const [tx, setTx] = useState<TransactionRow | null>(null);
   const [items, setItems] = useState<TransactionItemWithItem[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Role Restriction Check: Only scrap controller can advance/edit stages
+  const canEdit = hasPermission(profile, 'transactions', 'edit');
+
+  // Editable Load Name State
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [editedName, setEditedName] = useState('');
+
+  // Modals & Forms
   const [weighingOpen, setWeighingOpen] = useState(false);
   const [itemsOpen, setItemsOpen] = useState(false);
   const [itemRows, setItemRows] = useState<ItemEditorRow[]>([]);
   const [saving, setSaving] = useState(false);
   const [cancelConfirm, setCancelConfirm] = useState(false);
 
-  // Multi-part scale modal state
+  // Multi-part scale modal
   const [multiPartModalOpen, setMultiPartModalOpen] = useState(false);
   const [activeMultiPartIndex, setActiveMultiPartIndex] = useState<number | null>(null);
 
-  // Weighing form
+  // Weighing form (Scale 1)
   const [weighingForm, setWeighingForm] = useState({
     first_weight: '',
     second_weight: '',
@@ -338,7 +423,10 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       supabase.from('transaction_items').select('*, scrap_items(*)').eq('transaction_id', transactionId).order('created_at'),
       supabase.from('scrap_items').select('*').eq('is_active', true).order('name'),
     ]);
-    setTx((txRes.data ?? null) as TransactionRow | null);
+    const data = (txRes.data ?? null) as TransactionRow | null;
+    setLoadError(txRes.error?.message ?? null);
+    setTx(data);
+    if (data) setEditedName(data.transaction_number);
     setItems((itemsRes.data ?? []) as TransactionItemWithItem[]);
     setScrapItems((siRes.data ?? []) as ScrapItem[]);
     setLoading(false);
@@ -349,18 +437,21 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   const status = tx?.status;
   const currentStepIndex = status ? STATUS_FLOW.indexOf(status) : -1;
 
+  async function handleSaveLoadName() {
+    if (!canEdit || !editedName.trim() || !tx) return;
+    setSaving(true);
+    await supabase.from('transactions').update({ transaction_number: editedName.trim() }).eq('id', transactionId);
+    setSaving(false);
+    setIsEditingName(false);
+    load();
+  }
+
   function advanceStatus(newStatus: TransactionStatus) {
     return supabase.from('transactions').update({ status: newStatus }).eq('id', transactionId);
   }
 
-  async function handleAdvance(target: TransactionStatus) {
-    setSaving(true);
-    await advanceStatus(target);
-    setSaving(false);
-    load();
-  }
-
   function openWeighing() {
+    if (!canEdit) return;
     const fw = tx?.first_weight ? String(tx.first_weight) : '';
     const sw = tx?.second_weight ? String(tx.second_weight) : '';
     const initialHire = tx?.hire_cost ? String(tx.hire_cost) : '';
@@ -373,7 +464,6 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     setWeighingOpen(true);
   }
 
-  // Live calculation of hire cost in weighing modal
   const liveWeighingHireCalc = useMemo(() => {
     const fw = parseFloat(weighingForm.first_weight) || 0;
     const sw = parseFloat(weighingForm.second_weight) || 0;
@@ -382,13 +472,12 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }, [weighingForm.first_weight, weighingForm.second_weight, tx?.vehicle_source, tx?.vehicles?.hire_cost]);
 
   async function handleSaveWeighing() {
-    if (!tx) return;
+    if (!tx || !canEdit) return;
     setSaving(true);
     const fw = parseFloat(weighingForm.first_weight) || 0;
     const sw = parseFloat(weighingForm.second_weight) || 0;
     const common = Math.max(0, fw - sw);
 
-    // Auto compute hire cost if vehicle is hired and not overridden
     let finalHireCost = 0;
     if (tx.vehicle_source === 'hired') {
       if (weighingForm.is_custom_hire_cost && weighingForm.hire_cost) {
@@ -398,11 +487,14 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       }
     }
 
-    const nextStatus = tx.status === 'collected'
-      ? 'first_weighing'
-      : tx.status === 'first_weighing'
-      ? 'second_weighing'
-      : tx.status;
+    // Direct streamlined stage progression:
+    // request_received -> first_weighing -> second_weighing
+    let nextStatus: TransactionStatus = tx.status;
+    if (tx.status === 'request_received') {
+      nextStatus = 'first_weighing';
+    } else if (tx.status === 'first_weighing') {
+      nextStatus = 'second_weighing';
+    }
 
     await supabase.from('transactions').update({
       first_weight: fw,
@@ -418,22 +510,25 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }
 
   function openItemsEditor() {
+    if (!canEdit) return;
     if (items.length > 0) {
       setItemRows(items.map((i) => ({
         id: i.id,
         scrap_item_id: i.scrap_item_id,
+        scale2_weight: String(i.final_weight),
         supplier_weight: String(i.supplier_weight),
         final_weight: String(i.final_weight),
         dust_weight: String(i.dust_weight),
         return_weight: String(i.return_weight),
         price_per_kg: String(i.price_per_kg),
-        pay_dust: i.pay_dust !== false, // default true
-        pay_short: i.pay_short !== false, // default true
+        pay_dust: i.pay_dust !== false,
+        pay_short: i.pay_short !== false,
         parts_data: i.parts_data || null,
       })));
     } else {
       setItemRows([{
         scrap_item_id: '',
+        scale2_weight: '',
         supplier_weight: '',
         final_weight: '',
         dust_weight: '',
@@ -449,6 +544,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   function addRow() {
     setItemRows([...itemRows, {
       scrap_item_id: '',
+      scale2_weight: '',
       supplier_weight: '',
       final_weight: '',
       dust_weight: '',
@@ -470,6 +566,10 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       const item = scrapItems.find((si) => si.id === value);
       if (item) updated[idx].price_per_kg = String(item.price_per_kg);
     }
+    // Auto sync scale2_weight to final_weight if final_weight not set
+    if (field === 'scale2_weight' && !updated[idx].final_weight) {
+      updated[idx].final_weight = String(value);
+    }
     setItemRows(updated);
   }
 
@@ -483,6 +583,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     const updated = [...itemRows];
     updated[activeMultiPartIndex] = {
       ...updated[activeMultiPartIndex],
+      scale2_weight: String(finalWeight),
       final_weight: String(finalWeight),
       parts_data: parts,
       overall_deduction: deduction,
@@ -490,22 +591,19 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     setItemRows(updated);
   }
 
-  // Calculate totals and item breakdowns from item rows
+  // Calculated totals including Transport Freight apportionment
   const calculatedTotals = useMemo(() => {
     let totalSupplier = 0, totalShort = 0, totalReturn = 0, totalDust = 0, totalFinal = 0, totalScrapAmount = 0;
 
     const rowDetails = itemRows.map((row) => {
       const sw = parseFloat(row.supplier_weight) || 0;
-      const fw = parseFloat(row.final_weight) || 0;
+      const fw = parseFloat(row.final_weight) || parseFloat(row.scale2_weight) || 0;
       const dw = parseFloat(row.dust_weight) || 0;
       const rw = parseFloat(row.return_weight) || 0;
       const price = parseFloat(row.price_per_kg) || 0;
 
-      // User's formula:
-      // Short = supplier_weight - (final_weight + dust_weight + return_weight)
+      // Short = Supplier Claimed - (Final + Dust + Return)
       const short = Math.max(0, sw - (fw + dw + rw));
-
-      // Payable weight = final_weight + dust (if paid) + short (if paid). Return is NOT paid.
       const payable = fw + (row.pay_dust ? dw : 0) + (row.pay_short ? short : 0);
       const amount = payable * price;
 
@@ -525,21 +623,21 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       };
     });
 
-    // Hire Cost calculation
-    // Net weight is common_weight from weighing (or total final weight if common_weight not yet recorded)
-    const netWeight = tx?.common_weight && Number(tx.common_weight) > 0 ? Number(tx.common_weight) : totalFinal;
-    const hireCalc = calculateHireCost(netWeight, tx?.vehicle_source || 'none', tx?.vehicles?.hire_cost);
+    const netScale1Weight = tx?.common_weight && Number(tx.common_weight) > 0 ? Number(tx.common_weight) : totalFinal;
+    const hireCalc = calculateHireCost(netScale1Weight, tx?.vehicle_source || 'none', tx?.vehicles?.hire_cost);
     const hireCost = tx?.vehicle_source === 'hired'
       ? (tx.hire_cost && Number(tx.hire_cost) > 0 ? Number(tx.hire_cost) : hireCalc.hireCost)
       : 0;
 
-    // Divide hire cost into each final weight strictly for each item
+    // Item Transport Cost is Total Transport Cost / each item final weight (apportioned strictly)
     const rowsWithHire = rowDetails.map((r) => {
-      const hireShare = totalFinal > 0 && hireCost > 0 ? (r.fw / totalFinal) * hireCost : 0;
+      const itemTransportShare = totalFinal > 0 && hireCost > 0 ? (r.fw / totalFinal) * hireCost : 0;
+      const unitTransportCost = r.fw > 0 ? itemTransportShare / r.fw : 0;
       return {
         ...r,
-        hireShare,
-        netTotalItem: r.computedAmount + hireShare,
+        itemTransportShare,
+        unitTransportCost,
+        totalItemCost: r.computedAmount + itemTransportShare,
       };
     });
 
@@ -560,7 +658,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }, [itemRows, tx]);
 
   async function handleSaveItems() {
-    if (!tx) return;
+    if (!tx || !canEdit) return;
     setSaving(true);
     const validRows = itemRows.filter((r) => r.scrap_item_id);
     if (validRows.length === 0) {
@@ -568,16 +666,12 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       return;
     }
 
-    // Delete existing items
-    await supabase.from('transaction_items').delete().eq('transaction_id', transactionId);
-
-    // Insert new items
     const totalFinal = calculatedTotals.totalFinal;
     const totalHire = calculatedTotals.hireCost;
 
     const itemPayloads = validRows.map((row) => {
       const sw = parseFloat(row.supplier_weight) || 0;
-      const fw = parseFloat(row.final_weight) || 0;
+      const fw = parseFloat(row.final_weight) || parseFloat(row.scale2_weight) || 0;
       const dw = parseFloat(row.dust_weight) || 0;
       const rw = parseFloat(row.return_weight) || 0;
       const price = parseFloat(row.price_per_kg) || 0;
@@ -605,15 +699,8 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       };
     });
 
-    // Defensive insert: if new columns don't exist yet, strip them
-    let { error: insertErr } = await supabase.from('transaction_items').insert(itemPayloads);
-    if (insertErr && insertErr.message && insertErr.message.includes('column')) {
-      const safePayloads = itemPayloads.map(({ pay_dust, pay_short, parts_data, hire_cost_share, ...rest }) => rest);
-      await supabase.from('transaction_items').insert(safePayloads);
-    }
-
-    // Update transaction totals
-    await supabase.from('transactions').update({
+    const { error: updateError } = await supabase.from('transactions').update({
+      transaction_items: itemPayloads,
       final_weight: calculatedTotals.totalFinal,
       total_short: calculatedTotals.totalShort,
       total_return: calculatedTotals.totalReturn,
@@ -622,6 +709,11 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       total_amount: calculatedTotals.grandTotal,
       status: 'finalizing' as TransactionStatus,
     }).eq('id', transactionId);
+    if (updateError) {
+      setSaving(false);
+      window.alert(`Could not save load items: ${updateError.message}`);
+      return;
+    }
 
     setSaving(false);
     setItemsOpen(false);
@@ -629,23 +721,79 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }
 
   async function handleComplete() {
-    if (!tx) return;
+    if (!tx || !canEdit) return;
     setSaving(true);
 
-    // Update status
-    await supabase.from('transactions').update({ status: 'completed' as TransactionStatus }).eq('id', transactionId);
+    const stockByItem = items.reduce<Record<string, number>>((totals, item) => {
+      totals[item.scrap_item_id] = (totals[item.scrap_item_id] || 0) + Number(item.payable_weight || 0);
+      return totals;
+    }, {});
+    const { data: existingMovements, error: movementsError } = await supabase
+      .from('stock_movements')
+      .select('*')
+      .eq('transaction_id', transactionId);
+    if (movementsError) {
+      setSaving(false);
+      window.alert(`Could not finalize load stock: ${movementsError.message}`);
+      return;
+    }
 
-    // Create stock movements for each item based on payable weight
-    const stockPayloads = items.map((i) => ({
-      scrap_item_id: i.scrap_item_id,
-      transaction_id: transactionId,
-      type: 'inward' as const,
-      quantity: i.payable_weight,
-      reference: `Load #${tx.transaction_number}`,
-      created_by: user?.id,
-    }));
-    if (stockPayloads.length > 0) {
-      await supabase.from('stock_movements').insert(stockPayloads);
+    for (const [scrapItemId, quantity] of Object.entries(stockByItem)) {
+      const movement = existingMovements?.find((candidate: { id?: string; scrap_item_id?: string | { id?: string }; reference?: string }) => {
+        const candidateItemId = typeof candidate.scrap_item_id === 'string'
+          ? candidate.scrap_item_id
+          : candidate.scrap_item_id?.id;
+        return candidateItemId === scrapItemId && (
+          candidate.reference?.startsWith('Buffer Stock:') ||
+          candidate.reference === `Load #${tx.transaction_number} completed` ||
+          candidate.reference === `Load #${tx.transaction_number}`
+        );
+      });
+      const payload = {
+        scrap_item_id: scrapItemId,
+        transaction_id: transactionId,
+        type: 'inward' as const,
+        quantity,
+        reference: `Load #${tx.transaction_number} completed`,
+        created_by: user?.id,
+      };
+      const { error: stockError } = movement
+        ? await supabase.from('stock_movements').update(payload).eq('id', movement.id)
+        : await supabase.from('stock_movements').insert(payload);
+      if (stockError) {
+        setSaving(false);
+        window.alert(`Could not finalize load stock: ${stockError.message}`);
+        return;
+      }
+    }
+
+    const activeItemIds = new Set(Object.keys(stockByItem));
+    for (const movement of existingMovements ?? []) {
+      if (!movement.reference?.startsWith('Buffer Stock:')) continue;
+      const movementItemId = typeof movement.scrap_item_id === 'string'
+        ? movement.scrap_item_id
+        : movement.scrap_item_id?.id;
+      if (movementItemId && activeItemIds.has(movementItemId)) continue;
+      const { error: stockError } = await supabase.from('stock_movements')
+        .update({
+          quantity: 0,
+          reference: `Load #${tx.transaction_number} completed; removed buffer (${Number(movement.quantity) || 0} kg)`,
+        })
+        .eq('id', movement.id);
+      if (stockError) {
+        setSaving(false);
+        window.alert(`Could not finalize load stock: ${stockError.message}`);
+        return;
+      }
+    }
+
+    const { error: updateError } = await supabase.from('transactions')
+      .update({ status: 'completed' as TransactionStatus })
+      .eq('id', transactionId);
+    if (updateError) {
+      setSaving(false);
+      window.alert(`Could not complete the load: ${updateError.message}`);
+      return;
     }
 
     setSaving(false);
@@ -653,54 +801,140 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }
 
   async function handleCancel() {
+    if (!canEdit) return;
     setCancelConfirm(false);
-    await supabase.from('transactions').update({ status: 'cancelled' as TransactionStatus }).eq('id', transactionId);
+    const { data: movements, error: movementsError } = await supabase
+      .from('stock_movements')
+      .select('*')
+      .eq('transaction_id', transactionId);
+    if (movementsError) {
+      window.alert(`Could not cancel load stock: ${movementsError.message}`);
+      return;
+    }
+    for (const movement of movements ?? []) {
+      if (!movement.reference?.startsWith('Buffer Stock:')) continue;
+      const initialQuantity = Number(movement.quantity) || 0;
+      const { error: stockError } = await supabase.from('stock_movements')
+        .update({
+          quantity: 0,
+          reference: `Cancelled buffer stock for Load #${tx?.transaction_number} (reversed ${initialQuantity} kg)`,
+        })
+        .eq('id', movement.id);
+      if (stockError) {
+        window.alert(`Could not cancel load stock: ${stockError.message}`);
+        return;
+      }
+    }
+    const { error: cancelError } = await supabase.from('transactions')
+      .update({ status: 'cancelled' as TransactionStatus })
+      .eq('id', transactionId);
+    if (cancelError) {
+      window.alert(`Could not cancel load: ${cancelError.message}`);
+      return;
+    }
     load();
   }
 
   if (loading) return <div className="py-20"><Spinner size={32} /></div>;
-  if (!tx) return <div className="py-20 text-center text-slate-500">Load not found</div>;
+  if (!tx) {
+    return (
+      <div className="py-20 flex flex-col items-center gap-4 text-center text-slate-500">
+        <p>{loadError || 'Load not found'}</p>
+        <Button variant="outline" onClick={onBack}>
+          <ArrowLeft size={16} /> Back to loads
+        </Button>
+      </div>
+    );
+  }
 
-  const canCancel = tx.status !== 'completed' && tx.status !== 'cancelled';
   const totalItemFinalWeight = items.reduce((s, i) => s + Number(i.final_weight || 0), 0);
+  const totalItemSupplierWeight = items.reduce((s, i) => s + Number(i.supplier_weight || 0), 0);
+  const scale1NetWeight = Number(tx.common_weight || 0);
+  const scale1Variance = totalItemSupplierWeight > 0 && scale1NetWeight > 0 ? scale1NetWeight - totalItemSupplierWeight : 0;
 
   return (
-    <div className="space-y-5 animate-fade-in">
-      {/* Header */}
-      <div className="flex items-center justify-between">
+    <div className="space-y-6 animate-fade-in">
+      {/* Top Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-5 rounded-2xl border border-slate-200">
         <div className="flex items-center gap-3">
-          <button onClick={onBack} className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 transition-colors">
+          <button onClick={onBack} className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 transition-colors">
             <ArrowLeft size={20} />
           </button>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-xl font-bold text-slate-900">Load #{tx.transaction_number}</h2>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
+              {isEditingName ? (
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={editedName}
+                    onChange={(e) => setEditedName(e.target.value)}
+                    className="font-bold text-lg h-9 w-64"
+                    placeholder="Enter Load Name"
+                  />
+                  <button
+                    onClick={handleSaveLoadName}
+                    className="p-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                    title="Save Load Name"
+                  >
+                    <Check size={16} />
+                  </button>
+                  <button
+                    onClick={() => { setIsEditingName(false); setEditedName(tx.transaction_number); }}
+                    className="p-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    title="Cancel"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xl font-black text-slate-900">{tx.transaction_number}</h2>
+                  {canEdit && (
+                    <button
+                      onClick={() => setIsEditingName(true)}
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+                      title="Rename Load"
+                    >
+                      <Pencil size={14} />
+                    </button>
+                  )}
+                </div>
+              )}
+              <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">
                 {VEHICLE_SOURCE_LABELS[tx.vehicle_source]}
               </span>
             </div>
-            <p className="text-sm text-slate-500">{tx.suppliers?.name} • Requested {formatDate(tx.request_date)}</p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Sent by <strong className="text-slate-800">{tx.suppliers?.name}</strong> • Received on {formatDate(tx.request_date)}
+            </p>
           </div>
         </div>
-        <Badge className={STATUS_COLORS[tx.status]}>{STATUS_LABELS[tx.status]}</Badge>
+
+        <div className="flex items-center gap-2">
+          {!canEdit && (
+            <span className="text-xs px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 flex items-center gap-1">
+              <ShieldAlert size={14} className="text-amber-600" /> View Only
+            </span>
+          )}
+          <Badge className={STATUS_COLORS[tx.status]}>{STATUS_LABELS[tx.status]}</Badge>
+        </div>
       </div>
 
-      {/* Status progress tracker */}
+      {/* Streamlined Status Stepper */}
       {tx.status !== 'cancelled' && (
         <Card>
-          <div className="flex items-center justify-between overflow-x-auto pb-2">
+          <div className="flex items-center justify-between overflow-x-auto pb-1">
             {STATUS_FLOW.map((s, idx) => {
               const done = idx <= currentStepIndex;
               const isCurrent = idx === currentStepIndex;
               return (
                 <div key={s} className="flex items-center flex-1 min-w-0">
                   <div className="flex flex-col items-center gap-1.5 flex-shrink-0">
-                    <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-medium transition-all ${
+                    <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold transition-all ${
                       done ? 'bg-emerald-500 text-white' : 'bg-slate-100 text-slate-400'
                     } ${isCurrent ? 'ring-4 ring-emerald-100' : ''}`}>
                       {done ? <CheckCircle2 size={16} /> : idx + 1}
                     </div>
-                    <span className={`text-xs whitespace-nowrap ${done ? 'text-slate-700 font-medium' : 'text-slate-400'}`}>
+                    <span className={`text-xs whitespace-nowrap ${done ? 'text-slate-800 font-bold' : 'text-slate-400'}`}>
                       {STATUS_LABELS[s]}
                     </span>
                   </div>
@@ -714,275 +948,252 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         </Card>
       )}
 
-      {/* Summary stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          label="Common Net Weight"
-          value={tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-'}
-          icon={<Scale size={22} />}
-        />
-        <StatCard
-          label="Final Weighed Weight"
-          value={tx.final_weight ? formatWeight(Number(tx.final_weight)) : '-'}
-          icon={<Package size={22} />}
-          color="text-blue-600"
-        />
-        <StatCard
-          label="Vehicle Hire Cost"
-          value={tx.hire_cost ? formatCurrency(Number(tx.hire_cost)) : (tx.vehicle_source === 'hired' ? '₹0.00' : 'N/A')}
-          icon={<Truck size={22} />}
-          color="text-amber-600"
-          trend={
-            tx.vehicle_source === 'hired' && Number(tx.common_weight) > 0
-              ? (Number(tx.common_weight) < 5500 ? '< 5,500 kg (₹15/kg)' : '≥ 5,500 kg (Vehicle Rate)')
-              : undefined
-          }
-        />
-        <StatCard
-          label="Total Load Amount"
-          value={tx.total_amount ? formatCurrency(Number(tx.total_amount)) : '-'}
-          icon={<DollarSign size={22} />}
-          color="text-emerald-600"
-        />
-      </div>
-
-      {/* Action buttons based on status */}
-      <Card title="Load Operations">
-        <div className="flex flex-wrap gap-3">
-          {tx.status === 'request_received' && (
-            <Button variant="secondary" onClick={() => handleAdvance('vehicle_arranged')} disabled={saving}>
-              <Truck size={18} /> Mark Vehicle Arranged
-            </Button>
-          )}
-          {tx.status === 'vehicle_arranged' && (
-            <Button variant="secondary" onClick={() => handleAdvance('in_transit')} disabled={saving}>
-              <Truck size={18} /> Mark In Transit
-            </Button>
-          )}
-          {tx.status === 'in_transit' && (
-            <Button variant="secondary" onClick={() => handleAdvance('collected')} disabled={saving}>
-              <Package size={18} /> Mark Collected
-            </Button>
-          )}
-          {tx.status === 'collected' && (
-            <Button variant="secondary" onClick={() => openWeighing()} disabled={saving}>
-              <Scale size={18} /> Enter First Weighing (Gross)
-            </Button>
-          )}
-          {tx.status === 'first_weighing' && (
-            <Button variant="secondary" onClick={() => openWeighing()} disabled={saving}>
-              <Scale size={18} /> Enter Second Weighing (Tare)
-            </Button>
-          )}
-          {tx.status === 'second_weighing' && (
-            <Button variant="secondary" onClick={() => openItemsEditor()} disabled={saving}>
-              <Calculator size={18} /> Finalize Scrap Items & Weights
-            </Button>
-          )}
-          {tx.status === 'finalizing' && (
-            <>
-              <Button variant="secondary" onClick={() => openItemsEditor()} disabled={saving}>
-                <Calculator size={18} /> Edit Finalization
+      {/* Stage Actions Bar (Controller Only) */}
+      <Card title="Stage Actions (Scrap Controller)">
+        {!canEdit ? (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 flex items-center gap-2">
+            <ShieldAlert size={16} className="text-amber-600" />
+            <span>Editing and advancing stages is disabled by your assigned permissions.</span>
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-3">
+            {tx.status === 'request_received' && (
+              <Button onClick={openWeighing} disabled={saving}>
+                <Scale size={18} /> Enter Scale 1 (First Weighing - Gross)
               </Button>
-              <Button onClick={() => handleComplete()} disabled={saving || items.length === 0}>
-                <CheckCircle2 size={18} /> Complete Load Transaction
+            )}
+            {tx.status === 'first_weighing' && (
+              <Button onClick={openWeighing} disabled={saving}>
+                <Scale size={18} /> Enter Scale 1 (Second Weighing - Tare)
               </Button>
-            </>
-          )}
-          {canCancel && (
-            <Button variant="danger" onClick={() => setCancelConfirm(true)} disabled={saving}>
-              Cancel Load
-            </Button>
-          )}
-        </div>
+            )}
+            {tx.status === 'second_weighing' && (
+              <Button onClick={openItemsEditor} disabled={saving}>
+                <Calculator size={18} /> Finalize Scale 2 Separate Items & Costs
+              </Button>
+            )}
+            {tx.status === 'finalizing' && (
+              <>
+                <Button variant="secondary" onClick={openItemsEditor} disabled={saving}>
+                  <Calculator size={18} /> Edit Scale 2 Items
+                </Button>
+                <Button onClick={handleComplete} disabled={saving || items.length === 0} className="bg-emerald-600 text-white">
+                  <CheckCircle2 size={18} /> Complete Load
+                </Button>
+              </>
+            )}
+            {tx.status !== 'completed' && tx.status !== 'cancelled' && (
+              <Button variant="danger" onClick={() => setCancelConfirm(true)} disabled={saving}>
+                Cancel Load
+              </Button>
+            )}
+          </div>
+        )}
       </Card>
 
-      {/* Weighing & Vehicle info */}
+      {/* Two Scales & Weighbridge Comparison Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <Card title="Weighbridge Details">
+        {/* Scale 1: Weighbridge Gross/Tare */}
+        <Card title="Scale 1: Weighbridge (Gross & Tare)">
           <div className="space-y-3">
-            <div className="flex justify-between">
-              <span className="text-sm text-slate-500">First Weight (Gross with Scrap)</span>
-              <span className="text-sm font-medium text-slate-900">{tx.first_weight ? formatWeight(Number(tx.first_weight)) : '-'}</span>
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-500">First Weight (Gross with vehicle):</span>
+              <span className="font-semibold text-slate-900">{tx.first_weight ? formatWeight(Number(tx.first_weight)) : '-'}</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-sm text-slate-500">Second Weight (Tare after Unload)</span>
-              <span className="text-sm font-medium text-slate-900">{tx.second_weight ? formatWeight(Number(tx.second_weight)) : '-'}</span>
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-500">Second Weight (Tare after unloading):</span>
+              <span className="font-semibold text-slate-900">{tx.second_weight ? formatWeight(Number(tx.second_weight)) : '-'}</span>
             </div>
-            <div className="flex justify-between pt-3 border-t border-slate-100">
-              <span className="text-sm font-medium text-slate-700">Common Net Weight (Gross - Tare)</span>
-              <span className="text-sm font-bold text-slate-900">{tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-'}</span>
+            <div className="flex justify-between text-sm pt-2 border-t border-slate-100">
+              <span className="font-bold text-slate-700">Scale 1 Net Total Weight:</span>
+              <span className="font-black text-slate-900 text-base">{tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-'}</span>
             </div>
-          </div>
-        </Card>
 
-        <Card title="Vehicle & Hire Cost Calculation">
-          <div className="space-y-3">
-            <div className="flex justify-between">
-              <span className="text-sm text-slate-500">Vehicle Source</span>
-              <span className="text-sm font-medium text-slate-900">{VEHICLE_SOURCE_LABELS[tx.vehicle_source]}</span>
-            </div>
-            {tx.vehicles && (
-              <div className="flex justify-between">
-                <span className="text-sm text-slate-500">Assigned Vehicle</span>
-                <span className="text-sm font-medium text-slate-900">
-                  {tx.vehicles.vehicle_number} {tx.vehicles.hire_cost ? `(Unique: ${formatCurrency(Number(tx.vehicles.hire_cost))})` : ''}
+            {totalItemSupplierWeight > 0 && scale1NetWeight > 0 && (
+              <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-xs flex justify-between items-center text-blue-900">
+                <span>Supplier Stated ({formatWeight(totalItemSupplierWeight)}) vs Scale 1:</span>
+                <span className="font-bold">
+                  {scale1Variance >= 0 ? `+${formatWeight(scale1Variance)}` : formatWeight(scale1Variance)}
                 </span>
               </div>
             )}
-            {tx.vehicle_source === 'hired' && (
-              <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-lg space-y-1">
-                <div className="flex justify-between items-center text-xs">
-                  <span className="text-amber-800 font-semibold">Hire Cost Rule Applied:</span>
-                  <span className="text-amber-900 font-bold">{formatCurrency(Number(tx.hire_cost || 0))}</span>
-                </div>
-                <p className="text-xs text-amber-700">
-                  {Number(tx.common_weight) < 5500
-                    ? `Load weight (${formatWeight(Number(tx.common_weight || 0))}) < 5,500 kg: Calculated at ₹15 per kg`
-                    : `Load weight (${formatWeight(Number(tx.common_weight || 0))}) ≥ 5,500 kg: Vehicle unique rate applied`}
-                </p>
-                <p className="text-[11px] text-amber-600">
-                  Hire cost is apportioned strictly into each item based on its final weight.
-                </p>
-              </div>
-            )}
+          </div>
+        </Card>
+
+        {/* Scale 2: Separated Items Overview */}
+        <Card title="Scale 2: Separated Platform Weighing">
+          <div className="space-y-3">
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-500">Separated Items Count:</span>
+              <span className="font-bold text-slate-900">{items.length} Materials</span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span className="text-slate-500">Total Scale 2 Weighed Weight:</span>
+              <span className="font-black text-slate-900 text-base">{formatWeight(totalItemFinalWeight)}</span>
+            </div>
+            <div className="flex justify-between text-sm pt-2 border-t border-slate-100">
+              <span className="font-medium text-slate-600">Transport Hire Cost:</span>
+              <span className="font-bold text-amber-700">{tx.hire_cost ? formatCurrency(Number(tx.hire_cost)) : formatCurrency(0)}</span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span className="font-bold text-slate-800">Grand Total Load Payable:</span>
+              <span className="font-black text-emerald-700 text-base">{formatCurrency(Number(tx.total_amount))}</span>
+            </div>
           </div>
         </Card>
       </div>
 
-      {/* Transaction items breakdown */}
+      {/* Scrap Items Cost Breakdown (Formula: Final + Dust + Short + Item Transport Cost) */}
       <Card
-        title="Scrap Items Cost Breakdown"
-        subtitle="Itemized weights, dust, return, short and hire cost apportionment per item"
+        title="Scale 2 Separated Scrap Items Cost Breakdown"
+        subtitle="Item Cost = Final Weight Cost + Dust (if paid) + Short (if paid) + Item Transport Freight Share"
       >
         {items.length === 0 ? (
-          <div className="py-10 text-center">
-            <Package className="mx-auto text-slate-300" size={32} />
-            <p className="text-sm text-slate-400 mt-2">No items finalized yet for this load</p>
-            {(tx.status === 'second_weighing' || tx.status === 'finalizing') && (
-              <Button variant="secondary" className="mt-3" onClick={() => openItemsEditor()}>
-                <Calculator size={18} /> Finalize Items & Costs
-              </Button>
-            )}
+          <div className="py-8 text-center text-slate-400 text-sm">
+            No items finalized yet on Scale 2.
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-slate-200 text-left bg-slate-50/60">
-                  <th className="px-3 py-2.5 font-semibold text-slate-600">Item</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Supplier Wt</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Final Wt</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Dust</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Return</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Short</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Payable Wt</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-600 text-right">Price/kg</th>
-                  {tx.vehicle_source === 'hired' && (
-                    <th className="px-3 py-2.5 font-semibold text-amber-800 text-right">Hire Share</th>
-                  )}
-                  <th className="px-3 py-2.5 font-semibold text-slate-700 text-right">Scrap Amount</th>
+                <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
+                  <th className="px-3 py-2.5">Scrap Item</th>
+                  <th className="px-3 py-2.5 text-right">Supplier Wt</th>
+                  <th className="px-3 py-2.5 text-right font-bold text-slate-800">Final Wt</th>
+                  <th className="px-3 py-2.5 text-right">Dust Wt</th>
+                  <th className="px-3 py-2.5 text-right text-red-600">Return Wt</th>
+                  <th className="px-3 py-2.5 text-right text-amber-600">Short Wt</th>
+                  <th className="px-3 py-2.5 text-right font-bold">Payable Wt</th>
+                  <th className="px-3 py-2.5 text-right">Price/kg</th>
+                  <th className="px-3 py-2.5 text-right text-amber-800">Item Transport Cost</th>
+                  <th className="px-3 py-2.5 text-right font-bold text-slate-900">Total Item Cost</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-slate-100">
                 {items.map((i) => {
                   const fw = Number(i.final_weight) || 0;
-                  const hireShare = totalItemFinalWeight > 0 && tx.vehicle_source === 'hired' && Number(tx.hire_cost) > 0
+                  const itemTransportShare = totalItemFinalWeight > 0 && Number(tx.hire_cost || 0) > 0
                     ? (fw / totalItemFinalWeight) * Number(tx.hire_cost)
                     : 0;
+                  const unitFreight = fw > 0 ? itemTransportShare / fw : 0;
+                  const totalItemCost = Number(i.amount) + itemTransportShare;
 
                   return (
-                    <tr key={i.id} className="border-b border-slate-50 hover:bg-slate-50/40">
-                      <td className="px-3 py-2.5 font-semibold text-slate-900">
-                        {i.scrap_items?.name ?? '-'}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-slate-600">{Number(i.supplier_weight).toFixed(3)}</td>
-                      <td className="px-3 py-2.5 text-right font-medium text-slate-900">{Number(i.final_weight).toFixed(3)}</td>
-                      <td className="px-3 py-2.5 text-right text-slate-600">
-                        {Number(i.dust_weight).toFixed(3)}
-                        <span className="text-[10px] ml-1 text-emerald-700 font-medium">paid</span>
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-red-500">
-                        {Number(i.return_weight).toFixed(3)}
-                        <span className="text-[10px] ml-1 text-red-600">returned</span>
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-amber-600 font-medium">
-                        {Number(i.short_weight).toFixed(3)}
-                        <span className="text-[10px] ml-1 text-emerald-700 font-medium">paid</span>
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-bold text-slate-900 bg-slate-50/50">
-                        {Number(i.payable_weight).toFixed(3)}
-                      </td>
+                    <tr key={i.id} className="hover:bg-slate-50/50">
+                      <td className="px-3 py-2.5 font-bold text-slate-900">{i.scrap_items?.name ?? '-'}</td>
+                      <td className="px-3 py-2.5 text-right text-slate-600">{Number(i.supplier_weight).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right font-black text-slate-900">{Number(i.final_weight).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right text-slate-600">{Number(i.dust_weight).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right text-red-500">{Number(i.return_weight).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right text-amber-600 font-semibold">{Number(i.short_weight).toFixed(2)}</td>
+                      <td className="px-3 py-2.5 text-right font-bold text-slate-900 bg-slate-50/50">{Number(i.payable_weight).toFixed(2)}</td>
                       <td className="px-3 py-2.5 text-right text-slate-600">{formatCurrency(Number(i.price_per_kg))}</td>
-                      {tx.vehicle_source === 'hired' && (
-                        <td className="px-3 py-2.5 text-right text-amber-700 font-medium">
-                          {formatCurrency(hireShare)}
-                        </td>
-                      )}
-                      <td className="px-3 py-2.5 text-right font-bold text-slate-900">{formatCurrency(Number(i.amount))}</td>
+                      <td className="px-3 py-2.5 text-right text-amber-700 font-semibold">
+                        {formatCurrency(itemTransportShare)}
+                        <span className="block text-[10px] text-slate-400">({formatCurrency(unitFreight)}/kg)</span>
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-black text-slate-900">{formatCurrency(totalItemCost)}</td>
                     </tr>
                   );
                 })}
               </tbody>
               <tfoot>
-                <tr className="border-t-2 border-slate-300 bg-slate-50 font-bold">
-                  <td className="px-3 py-3 text-slate-900">Totals</td>
+                <tr className="border-t-2 border-slate-300 bg-slate-50 font-bold text-xs">
+                  <td className="px-3 py-3 text-slate-900">Total</td>
+                  <td className="px-3 py-3 text-right">{totalItemSupplierWeight.toFixed(2)} kg</td>
+                  <td className="px-3 py-3 text-right text-slate-900">{totalItemFinalWeight.toFixed(2)} kg</td>
+                  <td className="px-3 py-3 text-right text-slate-600">{Number(tx.total_dust || 0).toFixed(2)} kg</td>
+                  <td className="px-3 py-3 text-right text-red-500">{Number(tx.total_return || 0).toFixed(2)} kg</td>
+                  <td className="px-3 py-3 text-right text-amber-600">{Number(tx.total_short || 0).toFixed(2)} kg</td>
                   <td className="px-3 py-3"></td>
-                  <td className="px-3 py-3 text-right text-slate-900">{Number(tx.final_weight).toFixed(3)} kg</td>
-                  <td className="px-3 py-3 text-right text-slate-600">{Number(tx.total_dust).toFixed(3)} kg</td>
-                  <td className="px-3 py-3 text-right text-red-500">{Number(tx.total_return).toFixed(3)} kg</td>
-                  <td className="px-3 py-3 text-right text-amber-600">{Number(tx.total_short).toFixed(3)} kg</td>
                   <td className="px-3 py-3"></td>
-                  <td className="px-3 py-3"></td>
-                  {tx.vehicle_source === 'hired' && (
-                    <td className="px-3 py-3 text-right text-amber-700">{formatCurrency(Number(tx.hire_cost || 0))}</td>
-                  )}
-                  <td className="px-3 py-3 text-right text-emerald-700 text-base">{formatCurrency(Number(tx.total_amount))}</td>
+                  <td className="px-3 py-3 text-right text-amber-700">{formatCurrency(Number(tx.hire_cost || 0))}</td>
+                  <td className="px-3 py-3 text-right text-emerald-800 text-sm font-black">{formatCurrency(Number(tx.total_amount))}</td>
                 </tr>
               </tfoot>
             </table>
-
-            {/* Explanatory Banner */}
-            <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 space-y-1">
-              <p className="font-semibold">Calculation Breakdown Applied:</p>
-              <p>
-                • <strong>Payable Weight</strong> = Final Weighed Weight + Dust (paid) + Short (paid).
-              </p>
-              <p>
-                • <strong>Return Items</strong> ({Number(tx.total_return).toFixed(3)} kg) were returned to supplier and are <em>not</em> paid.
-              </p>
-              {tx.vehicle_source === 'hired' && (
-                <p>
-                  • <strong>Hired Vehicle Cost</strong> ({formatCurrency(Number(tx.hire_cost || 0))}) is apportioned to each item in direct proportion to its final weight.
-                </p>
-              )}
-            </div>
           </div>
         )}
       </Card>
 
-      {/* Weighing Modal */}
+      {/* COMPLETE LOAD TRACEABILITY IN OTHER SECTIONS */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* Supplier / Who Sent */}
+        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+          <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
+            <ClipboardList size={16} className="text-blue-600" />
+            <span>Supplier Who Sent</span>
+          </div>
+          <p className="font-semibold text-slate-900">{tx.suppliers?.name}</p>
+          <p className="text-xs text-slate-500">{tx.suppliers?.phone || 'No phone'}</p>
+          <p className="text-xs text-slate-400 truncate">{tx.suppliers?.address || 'No address'}</p>
+        </div>
+
+        {/* Stock Overview Connection */}
+        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+          <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
+            <Boxes size={16} className="text-purple-600" />
+            <span>Stock Inventory</span>
+          </div>
+          <p className="text-xs text-slate-600">
+            {tx.status === 'completed'
+              ? `Credited ${formatWeight(totalItemFinalWeight)} to inward inventory`
+              : 'Will credit stock upon completion'}
+          </p>
+          <span className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+            tx.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+          }`}>
+            {tx.status === 'completed' ? 'In Stock Ledger' : 'Pending Weighing'}
+          </span>
+        </div>
+
+        {/* Supplier Target Connection */}
+        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+          <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
+            <Target size={16} className="text-emerald-600" />
+            <span>Supplier Target Period</span>
+          </div>
+          <p className="text-xs text-slate-600">
+            Tracked in monthly target period: <strong>{formatDate(tx.request_date)}</strong>
+          </p>
+          <p className="text-xs text-slate-500">Contributes to per-item target achievement</p>
+        </div>
+
+        {/* Casting & Production Connection */}
+        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+          <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
+            <Factory size={16} className="text-amber-600" />
+            <span>Casting Production</span>
+          </div>
+          <p className="text-xs text-slate-600">
+            Available for Cable / Ladder billet melting recipes once completed.
+          </p>
+          <p className="text-xs text-slate-400">{items.map((i) => i.scrap_items?.name).join(', ') || 'Scrap materials'}</p>
+        </div>
+      </div>
+
+      {/* Weighing Modal (Scale 1) */}
       <Modal
         open={weighingOpen}
         onClose={() => setWeighingOpen(false)}
-        title={tx.status === 'collected' ? 'First Weighing (Gross)' : 'Second Weighing (Tare)'}
-        subtitle="Enter gross and tare weighbridge weights to compute net common load weight and vehicle hire cost."
+        title={tx.status === 'request_received' ? 'Scale 1: First Weighing (Gross)' : 'Scale 1: Second Weighing (Tare)'}
+        subtitle="Weighbridge reading for the full vehicle to compute common load net weight"
         footer={
           <>
             <Button variant="outline" onClick={() => setWeighingOpen(false)}>Cancel</Button>
-            <Button onClick={handleSaveWeighing} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save Weighing'}</Button>
+            {canEdit && <Button onClick={handleSaveWeighing} disabled={saving}>{saving ? <Spinner size={18} /> : 'Save Weighing'}</Button>}
           </>
         }
       >
         <div className="space-y-4">
-          {tx.status === 'collected' && (
+          {tx.status === 'request_received' && (
             <Field label="First Weight - Gross (Vehicle with loaded scrap) in kg">
               <Input
                 type="number"
                 step="0.001"
                 value={weighingForm.first_weight}
                 onChange={(e) => setWeighingForm({ ...weighingForm, first_weight: e.target.value })}
-                placeholder="0.000"
+                placeholder="e.g. 15000"
               />
             </Field>
           )}
@@ -999,7 +1210,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                   step="0.001"
                   value={weighingForm.second_weight}
                   onChange={(e) => setWeighingForm({ ...weighingForm, second_weight: e.target.value })}
-                  placeholder="0.000"
+                  placeholder="e.g. 10000"
                 />
               </Field>
             </>
@@ -1008,19 +1219,15 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
           {weighingForm.first_weight && weighingForm.second_weight && (
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 space-y-2">
               <div className="flex justify-between text-sm">
-                <span className="text-emerald-800 font-semibold">Common Net Weight (Gross - Tare):</span>
+                <span className="text-emerald-800 font-semibold">Scale 1 Common Net Weight:</span>
                 <span className="font-bold text-emerald-900">
                   {formatWeight(Math.max(0, (parseFloat(weighingForm.first_weight) || 0) - (parseFloat(weighingForm.second_weight) || 0)))}
                 </span>
               </div>
-
               {tx.vehicle_source === 'hired' && (
-                <div className="pt-2 border-t border-emerald-200 text-xs space-y-1">
-                  <div className="flex justify-between">
-                    <span className="text-emerald-800 font-medium">Automatic Hire Cost:</span>
-                    <span className="font-bold text-emerald-900">{formatCurrency(liveWeighingHireCalc.hireCost)}</span>
-                  </div>
-                  <p className="text-[11px] text-emerald-700">{liveWeighingHireCalc.description}</p>
+                <div className="pt-2 border-t border-emerald-200 text-xs flex justify-between">
+                  <span className="text-emerald-800">Transport Hire Cost:</span>
+                  <span className="font-bold text-emerald-900">{formatCurrency(liveWeighingHireCalc.hireCost)}</span>
                 </div>
               )}
             </div>
@@ -1028,26 +1235,26 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         </div>
       </Modal>
 
-      {/* Items Editor Modal */}
+      {/* Scale 2 Items Editor Modal */}
       <Modal
         open={itemsOpen}
         onClose={() => setItemsOpen(false)}
-        title="Finalize Scrap Items & Weight Costing"
-        subtitle="Enter measured final weight, dust, return and short items. Supports multi-part platform scale breakdowns."
+        title="Scale 2: Separated Items & Cost Finalization"
+        subtitle="Break down the unloaded load into separate scrap items (e.g. Bus Plate & Cable), enter final weights, dust, return and short items."
         size="xl"
         footer={
           <>
             <Button variant="outline" onClick={() => setItemsOpen(false)}>Cancel</Button>
-            <Button onClick={handleSaveItems} disabled={saving || itemRows.filter((r) => r.scrap_item_id).length === 0}>
+            {canEdit && <Button onClick={handleSaveItems} disabled={saving || itemRows.filter((r) => r.scrap_item_id).length === 0}>
               {saving ? <Spinner size={18} /> : 'Save & Finalize Costing'}
-            </Button>
+            </Button>}
           </>
         }
       >
         <div className="space-y-4">
           {tx.common_weight > 0 && (
             <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 flex justify-between items-center text-sm">
-              <span className="text-blue-800 font-medium">Weighbridge Common Net Weight</span>
+              <span className="text-blue-800 font-medium">Scale 1 Weighbridge Common Net Weight:</span>
               <span className="font-bold text-blue-900">{formatWeight(Number(tx.common_weight))}</span>
             </div>
           )}
@@ -1055,22 +1262,19 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
           <div className="space-y-3">
             {itemRows.map((row, idx) => {
               const sw = parseFloat(row.supplier_weight) || 0;
-              const fw = parseFloat(row.final_weight) || 0;
+              const fw = parseFloat(row.final_weight) || parseFloat(row.scale2_weight) || 0;
               const dw = parseFloat(row.dust_weight) || 0;
               const rw = parseFloat(row.return_weight) || 0;
               const price = parseFloat(row.price_per_kg) || 0;
-
               const short = Math.max(0, sw - (fw + dw + rw));
               const payable = fw + (row.pay_dust ? dw : 0) + (row.pay_short ? short : 0);
               const amount = payable * price;
-
-              const itemName = scrapItems.find((s) => s.id === row.scrap_item_id)?.name || 'Item';
 
               return (
                 <div key={idx} className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                   <div className="flex flex-wrap items-end gap-2">
                     <div className="flex-1 min-w-[150px]">
-                      <label className="text-xs font-semibold text-slate-600">Scrap Item</label>
+                      <label className="text-xs font-semibold text-slate-600">Scrap Material</label>
                       <Select
                         value={row.scrap_item_id}
                         onChange={(e) => updateRow(idx, 'scrap_item_id', e.target.value)}
@@ -1095,12 +1299,11 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
 
                     <div className="w-32">
                       <div className="flex items-center justify-between">
-                        <label className="text-xs font-semibold text-slate-600">Final Wt</label>
+                        <label className="text-xs font-semibold text-slate-600">Scale 2 Final</label>
                         <button
                           type="button"
                           onClick={() => openMultiPartModal(idx)}
                           className="text-[10px] text-blue-600 hover:text-blue-800 font-semibold flex items-center gap-0.5"
-                          title="Open multi-part scale calculator (e.g. 13 parts)"
                         >
                           <Calculator size={11} /> Multi-Part
                         </button>
@@ -1140,7 +1343,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                     </div>
 
                     <div className="w-24">
-                      <label className="text-xs font-semibold text-slate-600">Price (₹/kg)</label>
+                      <label className="text-xs font-semibold text-slate-600">Price (LKR/kg)</label>
                       <Input
                         type="number"
                         step="0.01"
@@ -1155,14 +1358,13 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                       type="button"
                       onClick={() => removeRow(idx)}
                       className="p-2 mb-0.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
-                      title="Remove row"
                     >
                       <Trash2 size={16} />
                     </button>
                   </div>
 
-                  {/* Options & Formula Breakdown for this row */}
-                  <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between text-xs gap-3">
+                  {/* Options: Pay dust & short */}
+                  <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between text-xs gap-3">
                     <div className="flex items-center gap-4">
                       <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
                         <input
@@ -1171,7 +1373,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                           onChange={(e) => updateRow(idx, 'pay_dust', e.target.checked)}
                           className="rounded text-blue-600 focus:ring-blue-500 h-3.5 w-3.5"
                         />
-                        <span>Pay for Dust (+{dw.toFixed(2)} kg)</span>
+                        <span>Pay Dust (+{dw.toFixed(2)} kg)</span>
                       </label>
 
                       <label className="flex items-center gap-1.5 cursor-pointer text-slate-700">
@@ -1181,116 +1383,59 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                           onChange={(e) => updateRow(idx, 'pay_short', e.target.checked)}
                           className="rounded text-blue-600 focus:ring-blue-500 h-3.5 w-3.5"
                         />
-                        <span>Pay for Short (+{short.toFixed(2)} kg)</span>
+                        <span>Pay Short (+{short.toFixed(2)} kg)</span>
                       </label>
-
-                      {row.parts_data && row.parts_data.length > 0 && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 text-[11px] font-medium">
-                          <Sparkles size={11} /> {row.parts_data.length} parts weighed
-                        </span>
-                      )}
                     </div>
 
-                    {/* Calculated row summary */}
                     <div className="text-right">
-                      <span className="text-slate-500 mr-2">
-                        Payable: <strong className="text-slate-800">{payable.toFixed(3)} kg</strong>
-                      </span>
-                      <span className="font-bold text-emerald-700 text-sm">
-                        {formatCurrency(amount)}
-                      </span>
+                      <span className="text-slate-500 mr-2">Payable: <strong>{payable.toFixed(2)} kg</strong></span>
+                      <span className="font-bold text-emerald-700 text-sm">{formatCurrency(amount)}</span>
                     </div>
                   </div>
-
-                  {/* Formula visual callout */}
-                  {sw > 0 && price > 0 && (
-                    <div className="p-2 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-600">
-                      <strong>Breakdown:</strong> Final ({fw.toFixed(2)} × ₹{price})
-                      {row.pay_dust && dw > 0 && ` + Dust (${dw.toFixed(2)} × ₹${price})`}
-                      {row.pay_short && short > 0 && ` + Short (${short.toFixed(2)} × ₹${price})`}
-                      {rw > 0 && <span className="text-red-600"> [Return: {rw.toFixed(2)} kg returned, unpaid]</span>}
-                      {' = '}
-                      <strong className="text-slate-900">{formatCurrency(amount)}</strong>
-                    </div>
-                  )}
                 </div>
               );
             })}
           </div>
 
-          <Button variant="outline" onClick={addRow}><Plus size={18} /> Add Another Scrap Item</Button>
+          <Button variant="outline" size="sm" onClick={addRow}><Plus size={16} /> Add Separated Item</Button>
 
-          {/* Calculated Totals Box */}
+          {/* Totals Preview */}
           {itemRows.filter((r) => r.scrap_item_id).length > 0 && (
             <div className="bg-slate-900 rounded-xl p-4 text-white space-y-3">
-              <div className="flex items-center justify-between border-b border-slate-700 pb-2">
-                <p className="text-sm font-semibold text-slate-200">Load Totals & Hire Cost Distribution</p>
-                {tx.vehicle_source === 'hired' && (
-                  <span className="text-xs text-amber-400 font-medium">
-                    Hired Vehicle Rate: {formatCurrency(calculatedTotals.hireCost)}
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div>
-                  <p className="text-xs text-slate-400">Total Final Wt</p>
-                  <p className="text-sm font-bold text-white">{calculatedTotals.totalFinal.toFixed(3)} kg</p>
+                  <p className="text-slate-400">Total Scale 2 Final</p>
+                  <p className="text-sm font-bold text-white">{calculatedTotals.totalFinal.toFixed(2)} kg</p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-400">Total Dust (Paid)</p>
-                  <p className="text-sm font-bold text-slate-300">{calculatedTotals.totalDust.toFixed(3)} kg</p>
+                  <p className="text-slate-400">Total Short (Paid)</p>
+                  <p className="text-sm font-bold text-amber-400">{calculatedTotals.totalShort.toFixed(2)} kg</p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-400">Total Short (Paid)</p>
-                  <p className="text-sm font-bold text-amber-400">{calculatedTotals.totalShort.toFixed(3)} kg</p>
+                  <p className="text-slate-400">Total Dust (Paid)</p>
+                  <p className="text-sm font-bold text-slate-300">{calculatedTotals.totalDust.toFixed(2)} kg</p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-400">Total Return (Unpaid)</p>
-                  <p className="text-sm font-bold text-red-400">{calculatedTotals.totalReturn.toFixed(3)} kg</p>
+                  <p className="text-slate-400">Transport Freight</p>
+                  <p className="text-sm font-bold text-amber-400">{formatCurrency(calculatedTotals.hireCost)}</p>
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-slate-700 flex flex-wrap justify-between items-center gap-3">
-                <div className="text-xs text-slate-300">
-                  <span>Scrap Payable: <strong>{formatCurrency(calculatedTotals.totalScrapAmount)}</strong></span>
-                  {tx.vehicle_source === 'hired' && (
-                    <span className="ml-3">
-                      + Hire Cost: <strong className="text-amber-400">{formatCurrency(calculatedTotals.hireCost)}</strong>
-                    </span>
-                  )}
-                </div>
-
-                <div>
-                  <span className="text-xs text-slate-400 mr-2">Grand Total:</span>
-                  <span className="text-lg font-black text-emerald-400">
-                    {formatCurrency(calculatedTotals.grandTotal)}
-                  </span>
-                </div>
+              <div className="pt-2 border-t border-slate-700 flex justify-between items-center">
+                <span className="text-xs text-slate-300">Grand Total Payable:</span>
+                <span className="text-lg font-black text-emerald-400">{formatCurrency(calculatedTotals.grandTotal)}</span>
               </div>
-
-              {tx.vehicle_source === 'hired' && calculatedTotals.totalFinal > 0 && (
-                <div className="p-2.5 rounded-lg bg-slate-800 text-[11px] text-slate-300 space-y-1">
-                  <p className="text-amber-300 font-semibold">Hire Cost Division by Final Weight:</p>
-                  {calculatedTotals.rowsWithHire.map((r, i) => (
-                    <div key={i} className="flex justify-between">
-                      <span>{scrapItems.find((s) => s.id === r.scrap_item_id)?.name || `Item ${i + 1}`}: {r.fw.toFixed(2)} kg</span>
-                      <span className="text-amber-400 font-medium">{formatCurrency(r.hireShare)}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           )}
         </div>
       </Modal>
 
-      {/* Multi-Part Weighing Modal */}
+      {/* Multi-part scale modal */}
       {activeMultiPartIndex !== null && (
         <MultiPartWeighingModal
           open={multiPartModalOpen}
           onClose={() => setMultiPartModalOpen(false)}
-          itemName={scrapItems.find((s) => s.id === itemRows[activeMultiPartIndex]?.scrap_item_id)?.name || 'Scrap Item'}
+          itemName={scrapItems.find((s) => s.id === itemRows[activeMultiPartIndex]?.scrap_item_id)?.name || 'Scrap Material'}
           initialParts={itemRows[activeMultiPartIndex]?.parts_data || null}
           initialDeduction={itemRows[activeMultiPartIndex]?.overall_deduction || 0}
           onApply={handleApplyMultiPart}
@@ -1299,9 +1444,9 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
 
       {/* Cancel Confirmation */}
       <ConfirmDialog
-        open={cancelConfirm}
+        open={canEdit && cancelConfirm}
         title="Cancel Load Transaction"
-        message="Are you sure you want to cancel this load? This cannot be undone."
+        message="Are you sure you want to cancel this load? Only Scrap Controllers can perform this action."
         onConfirm={handleCancel}
         onCancel={() => setCancelConfirm(false)}
         confirmLabel="Cancel Load"
