@@ -47,3 +47,63 @@
 .animate-slide-up {
   animation: slideUp 0.3s ease-out;
 }
+
+.pdf-preview-content {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 720px;
+  padding: 24px;
+  background: #fff;
+  color: #0f172a;
+}
+
+.pdf-preview-content [data-print-area] {
+  margin-bottom: 16px;
+}
+
+.pdf-preview-content .weights-print-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 12px !important;
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  #load-print-root,
+  #load-print-root * {
+    visibility: visible !important;
+  }
+
+  #load-print-root {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    overflow: visible;
+    background: white;
+    color: black;
+    animation: none !important;
+  }
+
+  .no-print,
+  .print-hidden {
+    display: none !important;
+  }
+
+  .print-section {
+    break-inside: avoid;
+    box-shadow: none !important;
+  }
+
+  .weights-print-grid {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 12px !important;
+  }
+}

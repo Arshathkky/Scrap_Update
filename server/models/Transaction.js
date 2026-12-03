@@ -11,6 +11,10 @@ const transactionItemSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    scale2_weight: {
+      type: Number,
+      default: 0,
+    },
     final_weight: {
       type: Number,
       default: 0,
@@ -19,11 +23,23 @@ const transactionItemSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    short_weight_override: {
+      type: Number,
+      default: null,
+    },
     return_weight: {
       type: Number,
       default: 0,
     },
     dust_weight: {
+      type: Number,
+      default: 0,
+    },
+    bag_weight: {
+      type: Number,
+      default: 0,
+    },
+    overall_deduction: {
       type: Number,
       default: 0,
     },
@@ -34,6 +50,14 @@ const transactionItemSchema = new mongoose.Schema(
     price_per_kg: {
       type: Number,
       default: 0,
+    },
+    supplier_price_band_rate: {
+      type: Number,
+      default: null,
+    },
+    supplier_item_price_rate: {
+      type: Number,
+      default: null,
     },
     amount: {
       type: Number,
@@ -115,6 +139,14 @@ const transactionSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    scale2_completed: {
+      type: Boolean,
+      default: false,
+    },
+    scale3_completed: {
+      type: Boolean,
+      default: false,
+    },
     final_weight: {
       type: Number,
       default: 0,
@@ -128,6 +160,10 @@ const transactionSchema = new mongoose.Schema(
       default: 0,
     },
     total_dust: {
+      type: Number,
+      default: 0,
+    },
+    total_bag: {
       type: Number,
       default: 0,
     },

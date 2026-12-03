@@ -2,8 +2,7 @@ import jwt from 'jsonwebtoken';
 import { User } from '../models/User.js';
 import { isDbConnected } from '../config/db.js';
 import { fallbackStore } from '../config/fallbackStore.js';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'scrap_management_secret_key_2026';
+import { getJwtSecret } from '../config/security.js';
 
 export async function requireAuth(req, res, next) {
   try {
@@ -13,7 +12,7 @@ export async function requireAuth(req, res, next) {
     }
 
     const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, getJwtSecret());
     
     const user = isDbConnected()
       ? await User.findById(decoded.id).select('-password')
@@ -33,7 +32,7 @@ export function optionalAuth(req, _res, next) {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
-      const decoded = jwt.verify(token, JWT_SECRET);
+      const decoded = jwt.verify(token, getJwtSecret());
       req.user = decoded;
     }
   } catch {

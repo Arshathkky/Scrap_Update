@@ -8,35 +8,7 @@ const DATA_DIR = path.join(__dirname, '../data');
 const DATA_FILE = path.join(DATA_DIR, 'db.json');
 
 const INITIAL_DATA = {
-  users: [
-    {
-      id: 'usr-admin-1',
-      email: 'admin@scrap.com',
-      password: '$2a$10$abcdefghijklmnopqrstuvwxyz123456', // bcrypt placeholder
-      full_name: 'Plant Management Admin',
-      role: 'management',
-      permissions: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
-      created_at: new Date().toISOString(),
-    },
-    {
-      id: 'usr-controller-1',
-      email: 'controller@scrap.com',
-      password: '$2a$10$abcdefghijklmnopqrstuvwxyz123456',
-      full_name: 'Chief Scrap Controller',
-      role: 'scrap_controller',
-      permissions: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock'],
-      created_at: new Date().toISOString(),
-    },
-    {
-      id: 'usr-production-1',
-      email: 'production@scrap.com',
-      password: '$2a$10$abcdefghijklmnopqrstuvwxyz123456',
-      full_name: 'Foundry Furnace Supervisor',
-      role: 'production',
-      permissions: ['dashboard', 'stock', 'production'],
-      created_at: new Date().toISOString(),
-    },
-  ],
+  users: [],
   suppliers: [
     {
       id: 'sup-1',
@@ -98,6 +70,8 @@ const INITIAL_DATA = {
   transactions: [],
   stock_movements: [],
   supplier_targets: [],
+  supplier_item_prices: [],
+  print_templates: [],
   payments: [],
   production_usage: [],
   casting_recipes: [
@@ -135,6 +109,21 @@ class FallbackStore {
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, 'utf-8');
         this.data = JSON.parse(raw);
+        let migratedPrices = false;
+        this.data.supplier_item_prices = (this.data.supplier_item_prices || []).map((price) => {
+          if (price.price_per_kg != null || !Array.isArray(price.rate_bands)) return price;
+          const baseBand = price.rate_bands.find((band) => Number(band.min_weight_kg) === 0);
+          if (!baseBand) return price;
+          migratedPrices = true;
+          const { rate_bands, ...rest } = price;
+          return {
+            ...rest,
+            price_per_kg: Number(baseBand.rate_per_kg),
+            effective_from: String(price.created_at || new Date(0).toISOString()).slice(0, 10),
+            effective_to: null,
+          };
+        });
+        if (migratedPrices) this.save();
       } else {
         this.save();
       }

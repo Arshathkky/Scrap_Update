@@ -1,7 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import {
-  Layers, Database, Play, AlertCircle, CheckCircle2, RotateCcw,
-  Sparkles, Scale, RefreshCw, Printer, ArrowRight,
+  Layers, Database, Play, AlertCircle, RotateCcw, Printer,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -25,25 +24,9 @@ export const DEFAULT_RECIPE_MIX = [
   { id: 'mix-9', name: 'Ceiling Sheet', cable_kg: 0, ladder_kg: 0 },
 ];
 
-// Initial stock inventory from Image 2
-export const DEFAULT_INVENTORY_STOCK: Array<{
-  name: string;
-  stock_kg: number;
-  manual_net_deficit?: number;
-  manual_avail_batches?: number;
-}> = [
-  { name: 'CEB Cable', stock_kg: 34721.10, manual_net_deficit: -23318.90, manual_avail_batches: 24.5 },
-  { name: 'Binding Wire', stock_kg: 1000.00 },
-  { name: 'Ingot ( 98% Cable )', stock_kg: 960.00 },
-  { name: 'Scrap - Outside', stock_kg: 275595.00, manual_net_deficit: 75595.00, manual_avail_batches: 55.1 },
-  { name: 'But End', stock_kg: 10313.00, manual_net_deficit: -31823.00, manual_avail_batches: 21.8 },
-  { name: 'Profile Scrap Inhouse', stock_kg: 27864.00, manual_net_deficit: -24136.00, manual_avail_batches: 21.4 },
-  { name: 'Ceiling Sheet', stock_kg: 1500.00, manual_net_deficit: -9783.00, manual_avail_batches: 5.6 },
-  { name: 'Construction Plate', stock_kg: 20717.00, manual_net_deficit: -11283.00, manual_avail_batches: 5.2 },
-  { name: 'CTB Bus Plate', stock_kg: 41981.00, manual_net_deficit: 9981.00, manual_avail_batches: 10.5 },
-  { name: 'Ingot (Beer Tin)', stock_kg: 23916.00 },
-  { name: 'Beer Tin', stock_kg: 18499.00 },
-];
+function normalizeMaterialName(name: string) {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
 
 export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixProps) {
   // Unit mode: kg vs Metric Tons (MT)
@@ -54,19 +37,22 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
   const [ladderBatches, setLadderBatches] = useState<number>(8);
   const [completedBatches, setCompletedBatches] = useState<number>(0);
 
-  // Stock mode: reference image stock vs live database stock
-  const [stockSource, setStockSource] = useState<'reference' | 'live'>('reference');
-
   // Recipe weights per batch
   const [recipes, setRecipes] = useState(DEFAULT_RECIPE_MIX);
-  const [stockInventory, setStockInventory] = useState(DEFAULT_INVENTORY_STOCK);
+  const stockInventory = useMemo(() => {
+    const names = new Map<string, string>();
+    recipes.forEach((recipe) => names.set(normalizeMaterialName(recipe.name), recipe.name));
+    stockSummary.forEach((stock) => {
+      names.set(normalizeMaterialName(stock.scrap_item_name), stock.scrap_item_name);
+    });
+    return Array.from(names.values()).map((name) => ({ name }));
+  }, [recipes, stockSummary]);
 
-  // Live stock lookup map
+  // Stock is read only from the current inventory summary.
   const liveStockMap = useMemo(() => {
     const map: Record<string, number> = {};
     stockSummary.forEach((s) => {
-      const lower = s.scrap_item_name.toLowerCase().trim();
-      map[lower] = Math.max(0, Number(s.current_stock) || 0);
+      map[normalizeMaterialName(s.scrap_item_name)] = Math.max(0, Number(s.current_stock) || 0);
     });
     return map;
   }, [stockSummary]);
@@ -75,8 +61,8 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
   const scale = unit === 'MT' ? 0.001 : 1;
   const unitLabel = unit === 'MT' ? 'MT' : 'kg';
 
-  const formatVal = (val: number | undefined | null, decimals: number = 2) => {
-    if (val === undefined || val === null || val === 0) return '-';
+  const formatVal = (val: number | undefined | null, decimals: number = 2, showZero = false) => {
+    if (val === undefined || val === null || (val === 0 && !showZero)) return '-';
     const scaledVal = val * scale;
     return scaledVal.toLocaleString('en-IN', {
       minimumFractionDigits: decimals,
@@ -95,18 +81,10 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
 
   // Bottom Table: Material Requirement, Stock Availability, Net Deficit & Available Batches
   const availabilityMatrix = useMemo(() => {
-    // Collect all items to evaluate
-    const allItemNames = Array.from(
-      new Set([
-        ...recipes.map((r) => r.name),
-        ...stockInventory.map((s) => s.name),
-      ])
-    );
-
     // Map recipes by normalized name
     const recipeMap: Record<string, typeof recipes[0]> = {};
     recipes.forEach((r) => {
-      recipeMap[r.name.toLowerCase().replace(/[^a-z0-9]/g, '')] = r;
+      recipeMap[normalizeMaterialName(r.name)] = r;
     });
 
     let overallMinCableBatches = Infinity;
@@ -114,14 +92,8 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
     let bottleneckItem = '';
 
     const rows = stockInventory.map((item) => {
-      const normName = item.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const matchedRecipe =
-        recipeMap[normName] ||
-        recipes.find(
-          (r) =>
-            normName.includes(r.name.toLowerCase().replace(/[^a-z0-9]/g, '')) ||
-            r.name.toLowerCase().replace(/[^a-z0-9]/g, '').includes(normName)
-        );
+      const normName = normalizeMaterialName(item.name);
+      const matchedRecipe = recipeMap[normName];
 
       const cablePerBatch = matchedRecipe ? matchedRecipe.cable_kg : 0;
       const ladderPerBatch = matchedRecipe ? matchedRecipe.ladder_kg : 0;
@@ -130,21 +102,10 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
       const totalReqKg =
         cablePerBatch * cableBatches + ladderPerBatch * ladderBatches;
 
-      // Available stock
-      let currentStockKg = item.stock_kg;
-      if (stockSource === 'live') {
-        const live = liveStockMap[item.name.toLowerCase().trim()];
-        if (live !== undefined) {
-          currentStockKg = live;
-        }
-      }
+      const currentStockKg = liveStockMap[normName] ?? 0;
 
       // Net Requirement / Deficit
-      // If stockSource === 'reference' and item has manual_net_deficit, prefer it or calculate
-      let netDiffKg = currentStockKg - totalReqKg;
-      if (stockSource === 'reference' && item.manual_net_deficit !== undefined && cableBatches === 40 && ladderBatches === 8) {
-        netDiffKg = item.manual_net_deficit;
-      }
+      const netDiffKg = currentStockKg - totalReqKg;
 
       // Available Batch Qty (how many batches this material supports)
       let availBatches = 0;
@@ -160,10 +121,6 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
           overallMinLadderBatches = availBatches;
           bottleneckItem = item.name;
         }
-      }
-
-      if (stockSource === 'reference' && item.manual_avail_batches !== undefined && cableBatches === 40) {
-        availBatches = item.manual_avail_batches;
       }
 
       return {
@@ -184,16 +141,14 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
       safeCableBatches,
       bottleneckItem,
     };
-  }, [recipes, stockInventory, cableBatches, ladderBatches, stockSource, liveStockMap]);
+  }, [recipes, stockInventory, cableBatches, ladderBatches, liveStockMap]);
 
   // Reset to default matrix
   function handleReset() {
     setRecipes(DEFAULT_RECIPE_MIX);
-    setStockInventory(DEFAULT_INVENTORY_STOCK);
     setCableBatches(40);
     setLadderBatches(8);
     setCompletedBatches(0);
-    setStockSource('reference');
   }
 
   return (
@@ -233,23 +188,9 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
             </button>
           </div>
 
-          {/* Stock Source Toggle */}
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setStockSource(stockSource === 'reference' ? 'live' : 'reference')}
-            className="border-indigo-400/50 text-indigo-200 hover:bg-indigo-900/50 text-xs"
-          >
-            {stockSource === 'reference' ? (
-              <>
-                <Database size={13} className="mr-1 text-emerald-400" /> Source: Excel Reference
-              </>
-            ) : (
-              <>
-                <RefreshCw size={13} className="mr-1 text-blue-400 animate-spin" /> Source: Live Warehouse Stock
-              </>
-            )}
-          </Button>
+          <div className="flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-900/30 px-2.5 py-1.5 text-xs font-semibold text-emerald-200">
+            <Database size={13} /> Live Warehouse Stock
+          </div>
 
           <Button
             size="sm"
@@ -427,7 +368,7 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
 
                   {/* Current Stock Availability */}
                   <td className="py-1.5 px-3 border-r border-slate-300 text-right font-bold text-slate-950">
-                    {formatVal(row.currentStockKg)}
+                    {formatVal(row.currentStockKg, 2, true)}
                   </td>
 
                   {/* Net Material Requirement (DEFICIT IN SOFT RED WITH PARENTHESES LIKE IMAGE 2) */}

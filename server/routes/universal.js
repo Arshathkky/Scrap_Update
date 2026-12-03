@@ -8,11 +8,13 @@ import { ScrapItem } from '../models/ScrapItem.js';
 import { Transaction } from '../models/Transaction.js';
 import { StockMovement } from '../models/StockMovement.js';
 import { SupplierTarget } from '../models/SupplierTarget.js';
+import { SupplierItemPrice } from '../models/SupplierItemPrice.js';
+import { PrintTemplate } from '../models/PrintTemplate.js';
 import { Payment } from '../models/Payment.js';
 import { ProductionUsage } from '../models/ProductionUsage.js';
 import { CastingRecipe } from '../models/CastingRecipe.js';
 import { CastingBatchRun } from '../models/CastingBatchRun.js';
-import { optionalAuth, authorizeSection } from '../middleware/auth.js';
+import { optionalAuth, authorizeSection, requireAuth } from '../middleware/auth.js';
 import { getEffectivePermissions } from './auth.js';
 
 const router = express.Router();
@@ -26,6 +28,8 @@ const modelMap = {
   transactions: Transaction,
   stock_movements: StockMovement,
   supplier_targets: SupplierTarget,
+  supplier_item_prices: SupplierItemPrice,
+  print_templates: PrintTemplate,
   payments: Payment,
   production_usage: ProductionUsage,
   casting_recipes: CastingRecipe,
@@ -44,13 +48,29 @@ const sectionMap = {
   stock_summary: 'stock',
   stock_item_loads: 'stock',
   supplier_targets: 'targets',
+  supplier_item_prices: 'targets',
+  print_templates: 'transactions',
   payments: 'payments',
   production_usage: 'production',
   casting_recipes: 'production',
   casting_batch_runs: 'production',
 };
 
+function authorizeSupplierItemPrices(req, res, next) {
+  requireAuth(req, res, () => {
+    if (req.user.role === 'management') return next();
+    const actionByMethod = { GET: 'view', POST: 'create', PUT: 'edit', PATCH: 'edit', DELETE: 'delete' };
+    const action = actionByMethod[req.method];
+    const permissions = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const sections = req.method === 'GET' ? ['targets', 'transactions'] : ['targets'];
+    const allowed = sections.some((section) => permissions.includes(section) || permissions.includes(`${section}:${action}`));
+    if (allowed) return next();
+    return res.status(403).json({ error: `Permission denied for supplier item prices:${action || req.method}` });
+  });
+}
+
 router.use('/:table', (req, res, next) => {
+  if (req.params.table === 'supplier_item_prices') return authorizeSupplierItemPrices(req, res, next);
   const section = sectionMap[req.params.table];
   if (!section) return res.status(404).json({ error: `Table '${req.params.table}' not found` });
   return authorizeSection(section)(req, res, next);
@@ -58,6 +78,41 @@ router.use('/:table', (req, res, next) => {
 
 function getModel(table) {
   return modelMap[table] || null;
+}
+
+function pricingDate(value) {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  const date = String(value).slice(0, 10);
+  const parsedDate = new Date(`${date}T00:00:00Z`);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date)
+    && !Number.isNaN(parsedDate.getTime())
+    && parsedDate.toISOString().slice(0, 10) === date
+    ? date
+    : null;
+}
+
+function validateSupplierItemPrice(payload) {
+  const price = Number(payload.price_per_kg);
+  const start = pricingDate(payload.effective_from);
+  const end = payload.effective_to == null || payload.effective_to === ''
+    ? null
+    : pricingDate(payload.effective_to);
+  if (!payload.supplier_id || !payload.scrap_item_id || !Number.isFinite(price) || price < 0) {
+    return 'Supplier, scrap item, and a valid non-negative price per kg are required';
+  }
+  if (!start || (payload.effective_to && !end) || (end && end < start)) {
+    return 'Enter a valid start date and an end date on or after it';
+  }
+  return null;
+}
+
+function pricePeriodsOverlap(first, second) {
+  const firstStart = pricingDate(first.effective_from);
+  const secondStart = pricingDate(second.effective_from);
+  const firstEnd = pricingDate(first.effective_to) || '9999-12-31';
+  const secondEnd = pricingDate(second.effective_to) || '9999-12-31';
+  return Boolean(firstStart && secondStart && firstStart <= secondEnd && secondStart <= firstEnd);
 }
 
 // GET /api/query/:table
@@ -229,6 +284,9 @@ router.get('/:table', optionalAuth, async (req, res) => {
         filter[k] = v;
       }
     }
+    if (table === 'print_templates') {
+      filter.created_by = req.user.id || req.user._id;
+    }
 
     if (isDbConnected()) {
       const Model = getModel(table);
@@ -315,9 +373,25 @@ router.get('/:table', optionalAuth, async (req, res) => {
 router.post('/:table', optionalAuth, async (req, res) => {
   try {
     const { table } = req.params;
+    if (table === 'print_templates' && Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Print templates must be created one at a time' });
+    }
     const payload = { ...req.body };
     if (req.user && !payload.created_by) {
       payload.created_by = req.user.id || req.user._id;
+    }
+    if (table === 'print_templates') {
+      payload.created_by = req.user.id || req.user._id;
+    }
+    if (table === 'supplier_item_prices') {
+      const validationError = validateSupplierItemPrice(payload);
+      if (validationError) return res.status(400).json({ error: validationError });
+      const periods = isDbConnected()
+        ? await SupplierItemPrice.find({ supplier_id: payload.supplier_id, scrap_item_id: payload.scrap_item_id }).lean()
+        : fallbackStore.find(table, { supplier_id: payload.supplier_id, scrap_item_id: payload.scrap_item_id });
+      if (periods.some((period) => pricePeriodsOverlap(payload, period))) {
+        return res.status(409).json({ error: 'This date range overlaps another price period for the same supplier and item' });
+      }
     }
 
     // Handle array bulk insert
@@ -406,17 +480,64 @@ router.post('/:table', optionalAuth, async (req, res) => {
 router.put('/:table/:id', optionalAuth, async (req, res) => {
   try {
     const { table, id } = req.params;
+    const updates = { ...req.body };
+    if (table === 'print_templates') {
+      delete updates.created_by;
+    }
+    if (table === 'supplier_item_prices') {
+      const current = isDbConnected()
+        ? await SupplierItemPrice.findById(id).lean()
+        : fallbackStore.findOne(table, { id });
+      if (!current) return res.status(404).json({ error: 'Record not found' });
+      const merged = {
+        ...current,
+        ...updates,
+        supplier_id: updates.supplier_id || current.supplier_id,
+        scrap_item_id: updates.scrap_item_id || current.scrap_item_id,
+        price_per_kg: updates.price_per_kg ?? current.price_per_kg,
+        effective_from: updates.effective_from ?? current.effective_from,
+        effective_to: updates.effective_to === undefined ? current.effective_to : updates.effective_to,
+      };
+      const validationError = validateSupplierItemPrice(merged);
+      if (validationError) return res.status(400).json({ error: validationError });
+      const periods = isDbConnected()
+        ? await SupplierItemPrice.find({
+          supplier_id: merged.supplier_id,
+          scrap_item_id: merged.scrap_item_id,
+        }).lean()
+        : fallbackStore.find(table, {
+          supplier_id: merged.supplier_id,
+          scrap_item_id: merged.scrap_item_id,
+        });
+      if (periods.some((period) => String(period._id || period.id) !== id && pricePeriodsOverlap(merged, period))) {
+        return res.status(409).json({ error: 'This date range overlaps another price period for the same supplier and item' });
+      }
+    }
 
     if (isDbConnected()) {
       const Model = getModel(table);
       if (!Model) return res.status(404).json({ error: `Table '${table}' not found` });
 
-      const updated = await Model.findByIdAndUpdate(id, req.body, { new: true });
+      const updated = table === 'print_templates'
+        ? await Model.findOneAndUpdate(
+          { _id: id, created_by: req.user.id || req.user._id },
+          updates,
+          { new: true }
+        )
+        : await Model.findByIdAndUpdate(id, updates, {
+          new: true,
+          ...(table === 'supplier_item_prices' ? { runValidators: true } : {}),
+        });
       if (!updated) return res.status(404).json({ error: 'Record not found' });
       const obj = updated.toJSON ? updated.toJSON() : updated;
       return res.json(obj);
     } else {
-      const updated = fallbackStore.update(table, id, req.body);
+      if (table === 'print_templates') {
+        const ownerId = req.user.id || req.user._id;
+        const ownedTemplate = fallbackStore.findOne(table, { id, created_by: ownerId });
+        if (!ownedTemplate) return res.status(404).json({ error: 'Record not found' });
+      }
+      const updated = fallbackStore.update(table, id, updates);
       if (!updated) return res.status(404).json({ error: 'Record not found' });
       return res.json(updated);
     }
@@ -434,9 +555,22 @@ router.delete('/:table/:id', optionalAuth, async (req, res) => {
       const Model = getModel(table);
       if (!Model) return res.status(404).json({ error: `Table '${table}' not found` });
 
-      await Model.findByIdAndDelete(id);
+      if (table === 'print_templates') {
+        const deleted = await Model.findOneAndDelete({
+          _id: id,
+          created_by: req.user.id || req.user._id,
+        });
+        if (!deleted) return res.status(404).json({ error: 'Record not found' });
+      } else {
+        await Model.findByIdAndDelete(id);
+      }
       return res.json({ message: 'Deleted successfully' });
     } else {
+      if (table === 'print_templates') {
+        const ownerId = req.user.id || req.user._id;
+        const ownedTemplate = fallbackStore.findOne(table, { id, created_by: ownerId });
+        if (!ownedTemplate) return res.status(404).json({ error: 'Record not found' });
+      }
       fallbackStore.delete(table, id);
       return res.json({ message: 'Deleted successfully' });
     }

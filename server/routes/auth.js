@@ -1,12 +1,13 @@
 import express from 'express';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
 import { isDbConnected } from '../config/db.js';
 import { fallbackStore } from '../config/fallbackStore.js';
 import { User } from '../models/User.js';
 import { requireAuth, authorizeManagement } from '../middleware/auth.js';
+import { getJwtSecret, isBcryptHash } from '../config/security.js';
 
 const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'scrap_management_secret_key_2026';
 
 const ROLE_PERMISSIONS = {
   management: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
@@ -21,6 +22,17 @@ export function getEffectivePermissions(user) {
   return ROLE_PERMISSIONS[user?.role] || [];
 }
 
+function publicUser(user) {
+  return {
+    id: user.id || user._id,
+    email: user.email,
+    full_name: user.full_name,
+    role: user.role,
+    permissions: getEffectivePermissions(user),
+    created_at: user.created_at,
+  };
+}
+
 function generateToken(user) {
   return jwt.sign(
     {
@@ -30,7 +42,7 @@ function generateToken(user) {
       full_name: user.full_name,
       permissions: getEffectivePermissions(user),
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: '30d' }
   );
 }
@@ -60,16 +72,7 @@ router.post('/register', authorizeManagement, async (req, res) => {
       await user.save();
 
       const token = generateToken(user);
-      return res.status(201).json({
-        user: {
-          id: user.id,
-          email: user.email,
-          full_name: user.full_name,
-          role: user.role,
-          created_at: user.created_at,
-        },
-        token,
-      });
+      return res.status(201).json({ user: publicUser(user), token });
     } else {
       const users = fallbackStore.getCollection('users');
       const existing = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
@@ -78,14 +81,14 @@ router.post('/register', authorizeManagement, async (req, res) => {
       }
       const user = fallbackStore.insert('users', {
         email: email.toLowerCase(),
-        password,
+        password: await bcrypt.hash(password, 10),
         full_name,
         role: role || 'scrap_controller',
         permissions: Array.isArray(permissions) ? permissions : [],
         permissions_configured: permissions_configured === true || Array.isArray(permissions),
       });
       const token = generateToken(user);
-      return res.status(201).json({ user, token });
+      return res.status(201).json({ user: publicUser(user), token });
     }
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -113,14 +116,7 @@ router.post('/login', async (req, res) => {
 
       const token = generateToken(user);
       return res.json({
-        user: {
-          id: user.id,
-          email: user.email,
-          full_name: user.full_name,
-          role: user.role,
-          permissions: getEffectivePermissions(user),
-          created_at: user.created_at,
-        },
+        user: publicUser(user),
         token,
       });
     } else {
@@ -129,13 +125,12 @@ router.post('/login', async (req, res) => {
       if (!user) {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
-      // Demo passwords or direct match
-      const validPasswords = ['admin123', 'controller123', 'production123', user.password];
-      if (!validPasswords.includes(password)) {
+      const isMatch = isBcryptHash(user.password) && await bcrypt.compare(password, user.password);
+      if (!isMatch) {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
       const token = generateToken(user);
-      return res.json({ user: { ...user, permissions: getEffectivePermissions(user) }, token });
+      return res.json({ user: publicUser(user), token });
     }
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -163,7 +158,7 @@ router.get('/me', requireAuth, async (req, res) => {
     } else {
       const users = fallbackStore.getCollection('users');
       const user = users.find((u) => u.id === req.user.id || u.email === req.user.email);
-      return res.json({ user: user ? { ...user, permissions: getEffectivePermissions(user) } : req.user });
+      return res.json({ user: user ? publicUser(user) : publicUser(req.user) });
     }
   } catch (err) {
     res.status(500).json({ error: err.message });

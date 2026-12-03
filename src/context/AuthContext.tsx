@@ -1,9 +1,8 @@
 import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from 'react';
 import { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
+import { API_BASE_URL } from '@/lib/apiUrl';
 import { Profile, UserRole } from '@/lib/types';
-
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 
 interface AuthContextType {
   user: User | null;
@@ -32,7 +31,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/auth/me`, {
+      const res = await fetch(`${API_BASE_URL}/auth/me`, {
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
@@ -42,6 +41,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (!res.ok) {
         console.error('Error fetching profile:', json?.error || res.statusText);
+        if (res.status === 401) {
+          await supabase.auth.signOut();
+        }
         setProfile(null);
         return;
       }

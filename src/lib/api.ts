@@ -1,5 +1,6 @@
 // Node.js + MongoDB REST API Client
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+import { API_BASE_URL } from './apiUrl';
+
 const TOKEN_KEY = 'scrap_jwt_token';
 
 export function getAuthToken(): string | null {
@@ -15,7 +16,7 @@ export function setAuthToken(token: string | null) {
 }
 
 async function request<T = unknown>(endpoint: string, options: RequestInit = {}): Promise<{ data: T | null; error: Error | null }> {
-  const url = `${API_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
   const token = getAuthToken();
 
   const headers: Record<string, string> = {

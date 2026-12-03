@@ -18,6 +18,12 @@ import { hasPermission } from '@/lib/permissions';
 function AppContent() {
   const { user, profile, loading } = useAuth();
   const [page, setPage] = useState<PageKey>('dashboard');
+  const [selectedLoadId, setSelectedLoadId] = useState<string | null>(null);
+
+  function openLoad(transactionId: string) {
+    setSelectedLoadId(transactionId);
+    setPage('transactions');
+  }
 
   if (loading) {
     return (
@@ -33,14 +39,14 @@ function AppContent() {
 
   const pages: Record<PageKey, React.ReactNode> = {
     dashboard: <DashboardPage onNavigate={setPage} />,
-    transactions: <TransactionsPage />,
-    payments: <PaymentsPage />,
+    transactions: <TransactionsPage initialTransactionId={selectedLoadId} onCloseLoad={() => setSelectedLoadId(null)} />,
+    payments: <PaymentsPage onOpenLoad={openLoad} />,
     suppliers: <SuppliersPage />,
     'scrap-items': <ScrapItemsPage />,
     vehicles: <VehiclesPage />,
-    stock: <StockPage />,
+    stock: <StockPage onOpenLoad={openLoad} />,
     production: <ProductionPage />,
-    targets: <TargetsPage />,
+    targets: <TargetsPage onOpenLoad={openLoad} />,
     users: <UserManagementPage />,
   };
   const pageContent = hasPermission(profile, page, 'view')

@@ -2,7 +2,8 @@
 // This provides seamless compatibility with the Node.js + MongoDB backend,
 // mapping all data queries to Express REST endpoints with fallback support.
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+import { API_BASE_URL } from './apiUrl';
+
 const TOKEN_KEY = 'scrap_jwt_token';
 const AUTH_USER_KEY = 'scrap_mongo_auth_user';
 
@@ -129,7 +130,7 @@ class QueryBuilder {
           queryParams.append('__limit', String(this.limitCount));
         }
 
-        const url = `${API_BASE}/query/${this.table}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+        const url = `${API_BASE_URL}/query/${this.table}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
         const res = await fetch(url, { headers });
         if (!res.ok) {
           const errData = await res.json().catch(() => null);
@@ -150,7 +151,7 @@ class QueryBuilder {
       }
 
       if (this.pendingAction === 'insert') {
-        const url = `${API_BASE}/query/${this.table}`;
+        const url = `${API_BASE_URL}/query/${this.table}`;
         const res = await fetch(url, {
           method: 'POST',
           headers,
@@ -173,7 +174,7 @@ class QueryBuilder {
 
       if (this.pendingAction === 'upsert' || this.pendingAction === 'update') {
         const targetId = this.filters.id || this.actionPayload?.id;
-        const url = targetId ? `${API_BASE}/query/${this.table}/${targetId}` : `${API_BASE}/query/${this.table}`;
+        const url = targetId ? `${API_BASE_URL}/query/${this.table}/${targetId}` : `${API_BASE_URL}/query/${this.table}`;
         const method = targetId ? 'PUT' : 'POST';
 
         const res = await fetch(url, {
@@ -201,7 +202,7 @@ class QueryBuilder {
         if (!targetId) {
           return { data: null, error: { message: 'Delete requires an id filter' } };
         }
-        const url = `${API_BASE}/query/${this.table}/${targetId}`;
+        const url = `${API_BASE_URL}/query/${this.table}/${targetId}`;
         const res = await fetch(url, {
           method: 'DELETE',
           headers,
@@ -268,7 +269,7 @@ export const supabase = {
 
     async signInWithPassword({ email, password }: { email: string; password: string }) {
       try {
-        const res = await fetch(`${API_BASE}/auth/login`, {
+        const res = await fetch(`${API_BASE_URL}/auth/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
@@ -307,7 +308,7 @@ export const supabase = {
       options?: { data?: { full_name?: string; role?: string } };
     }) {
       try {
-        const res = await fetch(`${API_BASE}/auth/register`, {
+        const res = await fetch(`${API_BASE_URL}/auth/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

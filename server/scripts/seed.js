@@ -6,47 +6,52 @@ import { Supplier } from '../models/Supplier.js';
 import { Vehicle } from '../models/Vehicle.js';
 import { CastingRecipe } from '../models/CastingRecipe.js';
 import { StockMovement } from '../models/StockMovement.js';
+import { getInitialAdmin } from '../config/security.js';
 
-dotenv.config();
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/scrap_management';
+const LEGACY_DEMO_USERS = [
+  { email: 'admin@scrap.com', password: 'admin123' },
+  { email: 'controller@scrap.com', password: 'controller123' },
+  { email: 'production@scrap.com', password: 'production123' },
+];
 
 export async function runSeed() {
   console.log(`[Seed] Connecting to MongoDB at ${MONGODB_URI}...`);
   await mongoose.connect(MONGODB_URI);
 
+  for (const legacyUser of LEGACY_DEMO_USERS) {
+    const user = await User.findOne({ email: legacyUser.email });
+    if (user && await user.comparePassword(legacyUser.password)) {
+      await User.deleteOne({ _id: user._id });
+      console.warn(`[Seed] Removed unchanged default demo account: ${legacyUser.email}`);
+    }
+  }
+
   // 1. Seed Users
-  const userCount = await User.countDocuments();
-  let controllerUser = null;
-  if (userCount === 0) {
-    console.log('[Seed] Seeding initial users...');
-    const users = await User.create([
-      {
-        email: 'admin@scrap.com',
-        password: 'admin123',
-        full_name: 'Plant Management Admin',
-        role: 'management',
-        permissions: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
-      },
-      {
-        email: 'controller@scrap.com',
-        password: 'controller123',
-        full_name: 'Chief Scrap Controller',
-        role: 'scrap_controller',
-        permissions: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock'],
-      },
-      {
-        email: 'production@scrap.com',
-        password: 'production123',
-        full_name: 'Foundry Furnace Supervisor',
-        role: 'production',
-        permissions: ['dashboard', 'stock', 'production'],
-      },
-    ]);
-    controllerUser = users[1];
-    console.log('[Seed] Created default users: admin@scrap.com, controller@scrap.com, production@scrap.com (Passwords: admin123, controller123, production123)');
-  } else {
-    controllerUser = await User.findOne({ role: 'scrap_controller' });
+  let managementUser = await User.findOne({ role: 'management' });
+  const initialAdmin = getInitialAdmin();
+  if (!managementUser && initialAdmin) {
+    console.log('[Seed] Creating the configured initial management user...');
+    managementUser = await User.create({
+      email: initialAdmin.email,
+      password: initialAdmin.password,
+      full_name: 'Plant Management Admin',
+      role: 'management',
+      permissions: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
+    });
+  } else if (!managementUser) {
+    console.info('[Seed] No management user exists. Set INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD to bootstrap management access.');
+  }
+  const removedOpeningStock = await StockMovement.deleteMany({ reference: 'Opening Inventory Balance' });
+  if (removedOpeningStock.deletedCount > 0) {
+    console.info(`[Seed] Removed ${removedOpeningStock.deletedCount} example opening stock movement(s).`);
   }
 
   // 2. Seed Scrap Items
@@ -74,32 +79,6 @@ export async function runSeed() {
     ]);
     console.log(`[Seed] Seeded ${seededItems.length} scrap items.`);
 
-    // Add initial stock movements to populate stock inventory matching Image 2
-    const cebItem = seededItems.find((s) => s.name === 'CEB Cable');
-    const outsideItem = seededItems.find((s) => s.name === 'Scrap - Outside');
-    const busItem = seededItems.find((s) => s.name === 'Scrap - CTB Bus Plate');
-    const butEndItem = seededItems.find((s) => s.name === 'But End');
-    const inhouseProf = seededItems.find((s) => s.name.includes('Inhouse'));
-
-    const initialStockList = [
-      { item: cebItem, qty: 34721.10 },
-      { item: outsideItem, qty: 275595.00 },
-      { item: busItem, qty: 41981.00 },
-      { item: butEndItem, qty: 10313.00 },
-      { item: inhouseProf, qty: 27864.00 },
-    ];
-
-    for (const st of initialStockList) {
-      if (st.item) {
-        await StockMovement.create({
-          scrap_item_id: st.item._id,
-          type: 'inward',
-          quantity: st.qty,
-          reference: 'Opening Inventory Balance',
-          created_by: controllerUser?._id || null,
-        });
-      }
-    }
   }
 
   // 3. Seed Suppliers

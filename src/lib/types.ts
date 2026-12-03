@@ -45,6 +45,17 @@ export interface ScrapItem {
   created_at: string;
 }
 
+export interface SupplierItemPrice {
+  id: string;
+  supplier_id: string;
+  scrap_item_id: string;
+  price_per_kg: number;
+  effective_from: string;
+  effective_to: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
 export interface Vehicle {
   id: string;
   vehicle_number: string;
@@ -74,10 +85,13 @@ export interface Transaction {
   first_weight: number;
   second_weight: number;
   common_weight: number;
+  scale2_completed?: boolean;
+  scale3_completed?: boolean;
   final_weight: number;
   total_short: number;
   total_return: number;
   total_dust: number;
+  total_bag?: number;
   hire_cost: number;
   total_amount: number;
   status: TransactionStatus;
@@ -94,12 +108,18 @@ export interface TransactionItem {
   transaction_id: string;
   scrap_item_id: string;
   supplier_weight: number;
+  scale2_weight?: number;
   final_weight: number;
   short_weight: number;
+  short_weight_override?: number | null;
   return_weight: number;
   dust_weight: number;
+  bag_weight?: number;
+  overall_deduction?: number;
   payable_weight: number;
   price_per_kg: number;
+  supplier_item_price_rate?: number | null;
+  supplier_price_band_rate?: number | null;
   amount: number;
   created_at: string;
   pay_dust?: boolean;
@@ -142,7 +162,16 @@ export interface SupplierTarget {
   id: string;
   supplier_id: string;
   scrap_item_id?: string | null;
+  scrap_item_ids?: string[];
   target_kg: number;
+  target_tiers?: Array<{ threshold_kg: number; rate_per_kg: number }>;
+  item_price?: number;
+  one_to_one_condition?: {
+    enabled: boolean;
+    paired_scrap_item_id?: string | null;
+    matched_price?: number;
+    unmatched_price?: number;
+  };
   period_month: string;
   start_date?: string | null;
   end_date?: string | null;
@@ -155,6 +184,15 @@ export interface SupplierTarget {
 export interface SupplierTargetWithSupplier extends SupplierTarget {
   suppliers?: Supplier;
   scrap_items?: ScrapItem;
+}
+
+export interface PrintTemplate {
+  id: string;
+  name: string;
+  areas_order: string[];
+  selected_areas: string[];
+  created_by: string;
+  created_at: string;
 }
 
 export interface ProductionUsage {

@@ -24,6 +24,26 @@ import { hasPermission } from '@/lib/permissions';
 const LOCAL_STORAGE_RECIPES_KEY = 'scrap_casting_recipes_v1';
 const LOCAL_STORAGE_BATCH_RUNS_KEY = 'scrap_casting_batch_runs_v1';
 
+function normalizeRecipe(recipe: CastingRecipe): CastingRecipe {
+  const batchSize = Number(recipe.batch_size_kg) || 1000;
+  return {
+    ...recipe,
+    batch_size_kg: batchSize,
+    items: recipe.items.map((item) => {
+      const savedQuantity = Math.max(0, Number(item.quantity_kg) || 0);
+      const legacyPercentage = Math.max(0, Number(item.percentage) || 0);
+      const quantity = savedQuantity > 0 || legacyPercentage === 0
+        ? savedQuantity
+        : (legacyPercentage / 100) * batchSize;
+      return {
+        ...item,
+        quantity_kg: quantity,
+        percentage: batchSize > 0 ? (quantity / batchSize) * 100 : 0,
+      };
+    }),
+  };
+}
+
 export function ProductionPage() {
   const { user, profile } = useAuth();
   const canCreate = hasPermission(profile, 'production', 'create');
@@ -97,13 +117,14 @@ export function ProductionPage() {
     // Load Recipes from DB or fallback to localStorage
     const { data: dbRecipes, error: rErr } = await supabase.from('casting_recipes').select('*').order('created_at', { ascending: false });
     if (!rErr && dbRecipes && dbRecipes.length > 0) {
-      setRecipes(dbRecipes as unknown as CastingRecipe[]);
+      const normalizedRecipes = (dbRecipes as unknown as CastingRecipe[]).map(normalizeRecipe);
+      setRecipes(normalizedRecipes);
       if (!selectedRecipeId) setSelectedRecipeId(dbRecipes[0].id);
     } else {
       try {
         const stored = localStorage.getItem(LOCAL_STORAGE_RECIPES_KEY);
         if (stored) {
-          const parsed = JSON.parse(stored) as CastingRecipe[];
+          const parsed = (JSON.parse(stored) as CastingRecipe[]).map(normalizeRecipe);
           setRecipes(parsed);
           if (parsed.length > 0 && !selectedRecipeId) setSelectedRecipeId(parsed[0].id);
         } else if (activeItems.length >= 2) {
@@ -117,9 +138,9 @@ export function ProductionPage() {
             notes: 'High-tensile furnace melt batch',
             created_at: new Date().toISOString(),
             items: [
-              { scrap_item_id: activeItems[0]?.id || '', percentage: 45 },
-              { scrap_item_id: activeItems[1]?.id || '', percentage: 35 },
-              ...(activeItems[2] ? [{ scrap_item_id: activeItems[2].id, percentage: 20 }] : []),
+              { scrap_item_id: activeItems[0]?.id || '', quantity_kg: 450, percentage: 45 },
+              { scrap_item_id: activeItems[1]?.id || '', quantity_kg: 350, percentage: 35 },
+              ...(activeItems[2] ? [{ scrap_item_id: activeItems[2].id, quantity_kg: 200, percentage: 20 }] : []),
             ],
           };
           setRecipes([defaultRecipe]);
@@ -203,8 +224,11 @@ export function ProductionPage() {
     const ingredientDetails = currentRecipe.items.map((item) => {
       const si = scrapItems.find((s) => s.id === item.scrap_item_id);
       const name = si?.name || 'Scrap Material';
-      const pct = Number(item.percentage) || 0;
-      const neededPerBatch = (pct / 100) * batchSize;
+      const savedQuantity = Number(item.quantity_kg);
+      const neededPerBatch = Number.isFinite(savedQuantity)
+        ? Math.max(0, savedQuantity)
+        : ((Number(item.percentage) || 0) / 100) * batchSize;
+      const pct = batchSize > 0 ? (neededPerBatch / batchSize) * 100 : 0;
       const currentStock = stockMap[item.scrap_item_id] ?? 0;
 
       const batchesSupported = neededPerBatch > 0 ? currentStock / neededPerBatch : 0;
@@ -250,10 +274,14 @@ export function ProductionPage() {
     return currentRecipe.items.map((it) => {
       const si = scrapItems.find((s) => s.id === it.scrap_item_id);
       const name = si?.name || 'Scrap Item';
-      const kg = ((it.percentage || 0) / 100) * (Number(currentRecipe.batch_size_kg) || 1000);
+      const batchSize = Number(currentRecipe.batch_size_kg) || 1000;
+      const kg = it.quantity_kg == null
+        ? ((it.percentage || 0) / 100) * batchSize
+        : Number(it.quantity_kg) || 0;
+      const percentage = batchSize > 0 ? (kg / batchSize) * 100 : 0;
       return {
         label: name,
-        value: it.percentage || 0,
+        value: percentage,
         sublabel: `${kg.toFixed(0)} kg / batch`,
       };
     });
@@ -389,12 +417,13 @@ export function ProductionPage() {
     if (recipe ? !canEdit : !canCreate) return;
     setError(null);
     if (recipe) {
+      const normalizedRecipe = normalizeRecipe(recipe);
       setRecipeForm({
         id: recipe.id,
         name: recipe.name,
         batch_size_kg: String(recipe.batch_size_kg),
         target_batches: String(recipe.target_batches || 10),
-        items: [...recipe.items],
+        items: normalizedRecipe.items,
         notes: recipe.notes || '',
       });
     } else {
@@ -405,6 +434,7 @@ export function ProductionPage() {
         target_batches: '10',
         items: scrapItems.slice(0, 3).map((si, i) => ({
           scrap_item_id: si.id,
+          quantity_kg: i === 0 ? 500 : i === 1 ? 300 : 200,
           percentage: i === 0 ? 50 : i === 1 ? 30 : 20,
         })),
         notes: '',
@@ -416,9 +446,10 @@ export function ProductionPage() {
   // Handle Save Recipe
   async function handleSaveRecipe() {
     if (recipeForm.id ? !canEdit : !canCreate) return;
-    const totalPct = recipeForm.items.reduce((s, it) => s + (Number(it.percentage) || 0), 0);
-    if (Math.abs(totalPct - 100) > 0.01) {
-      setError(`Item percentages must total exactly 100%. Current total: ${totalPct.toFixed(1)}%`);
+    const batchSize = parseFloat(recipeForm.batch_size_kg) || 0;
+    const totalKg = recipeForm.items.reduce((sum, item) => sum + (Number(item.quantity_kg) || 0), 0);
+    if (batchSize <= 0 || Math.abs(totalKg - batchSize) > 0.01) {
+      setError(`Composition weights must total the batch weight (${formatWeight(batchSize)}). Current total: ${formatWeight(totalKg)}.`);
       return;
     }
 
@@ -427,16 +458,23 @@ export function ProductionPage() {
     const payload: CastingRecipe = {
       id: recipeId,
       name: recipeForm.name,
-      batch_size_kg: parseFloat(recipeForm.batch_size_kg) || 1000,
+      batch_size_kg: batchSize,
       target_batches: parseInt(recipeForm.target_batches, 10) || 10,
-      items: recipeForm.items,
+      items: recipeForm.items.map((item) => {
+        const quantity = Number(item.quantity_kg) || 0;
+        return {
+          ...item,
+          quantity_kg: quantity,
+          percentage: batchSize > 0 ? (quantity / batchSize) * 100 : 0,
+        };
+      }),
       is_active: true,
       notes: recipeForm.notes || null,
       created_at: new Date().toISOString(),
     };
 
     // Try DB insert/update
-    await supabase.from('casting_recipes').upsert({
+    const { error: saveError } = await supabase.from('casting_recipes').upsert({
       id: payload.id,
       name: payload.name,
       batch_size_kg: payload.batch_size_kg,
@@ -445,6 +483,11 @@ export function ProductionPage() {
       is_active: payload.is_active,
       notes: payload.notes,
     });
+    if (saveError) {
+      setSaving(false);
+      setError(`Could not save recipe: ${saveError.message}`);
+      return;
+    }
 
     let updatedRecipes: CastingRecipe[] = [];
     if (recipeForm.id) {
@@ -699,7 +742,7 @@ export function ProductionPage() {
             {/* Visual Pie Chart of Recipe Criteria */}
             <Card
               title="Casting Recipe Composition Criteria"
-              subtitle={`Required material percentage mix per ${formatWeight(recipeStockCalculations?.batchSize || 1000)} batch`}
+              subtitle={`Required material weights per ${formatWeight(recipeStockCalculations?.batchSize || 1000)} batch`}
             >
               <div className="py-2">
                 <PieChart
@@ -712,7 +755,7 @@ export function ProductionPage() {
               </div>
 
               <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                <span>Total Formula Mix: <strong>100%</strong></span>
+                <span>Total Recipe Weight: <strong>{formatWeight(recipeStockCalculations?.ingredientDetails.reduce((sum, item) => sum + item.neededPerBatch, 0) || 0)}</strong></span>
                 {canEdit && <button
                   onClick={() => openRecipeEditor(currentRecipe || undefined)}
                   className="text-blue-600 hover:text-blue-700 font-medium"
@@ -746,7 +789,6 @@ export function ProductionPage() {
                     <thead>
                       <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
                         <th className="px-3 py-2.5">Scrap Material</th>
-                        <th className="px-3 py-2.5 text-right">Recipe %</th>
                         <th className="px-3 py-2.5 text-right">Per Batch (kg)</th>
                         <th className="px-3 py-2.5 text-right">In Stock (kg)</th>
                         <th className="px-3 py-2.5 text-right">Target Needed</th>
@@ -758,7 +800,6 @@ export function ProductionPage() {
                       {recipeStockCalculations?.ingredientDetails.map((ing) => (
                         <tr key={ing.scrap_item_id} className="hover:bg-slate-50/50">
                           <td className="px-3 py-2.5 font-bold text-slate-900">{ing.name}</td>
-                          <td className="px-3 py-2.5 text-right font-semibold text-slate-700">{ing.percentage}%</td>
                           <td className="px-3 py-2.5 text-right text-slate-600">{formatWeight(ing.neededPerBatch)}</td>
                           <td className="px-3 py-2.5 text-right font-bold text-slate-900">{formatWeight(ing.currentStock)}</td>
                           <td className="px-3 py-2.5 text-right text-blue-700 font-medium">
@@ -871,7 +912,7 @@ export function ProductionPage() {
             {/* Actual Production Pie Chart */}
             <Card
               title="Actual Production Scrap Consumption"
-              subtitle="Percentage and total weight share of each scrap material consumed in production"
+              subtitle="Weight and derived share of each scrap material consumed in production"
             >
               <div className="py-2">
                 <PieChart
@@ -1065,7 +1106,7 @@ export function ProductionPage() {
                 const toDeduct = ing.neededPerBatch * count;
                 return (
                   <div key={ing.scrap_item_id} className="flex justify-between items-center text-slate-700">
-                    <span>{ing.name} ({ing.percentage}%):</span>
+                    <span>{ing.name} ({formatWeight(ing.neededPerBatch)} per batch):</span>
                     <span className="font-bold text-red-600">-{formatWeight(toDeduct)}</span>
                   </div>
                 );
@@ -1091,7 +1132,7 @@ export function ProductionPage() {
         open={recipeModalOpen}
         onClose={() => setRecipeModalOpen(false)}
         title={recipeForm.id ? 'Edit Casting Recipe Criteria' : 'Create Casting Recipe Criteria'}
-        subtitle="Set the required percentage mix of scrap items (Cable, Profile, Cutpieces, etc.) per casting batch."
+        subtitle="Set each scrap item's required weight in kg. Item weights must total the batch weight."
         size="lg"
         footer={
           <>
@@ -1136,14 +1177,14 @@ export function ProductionPage() {
           {/* Ingredient Rows */}
           <div className="space-y-2">
             <div className="flex justify-between items-center">
-              <p className="text-xs font-semibold text-slate-700">Composition Items & Percentages (Must total 100%)</p>
+              <p className="text-xs font-semibold text-slate-700">Composition Items & Weights (kg per batch)</p>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => {
                   setRecipeForm({
                     ...recipeForm,
-                    items: [...recipeForm.items, { scrap_item_id: scrapItems[0]?.id || '', percentage: 0 }],
+                    items: [...recipeForm.items, { scrap_item_id: scrapItems[0]?.id || '', quantity_kg: 0, percentage: 0 }],
                   });
                 }}
                 className="h-7 text-xs"
@@ -1167,21 +1208,23 @@ export function ProductionPage() {
                     {scrapItems.map((si) => <option key={si.id} value={si.id}>{si.name}</option>)}
                   </Select>
 
-                  <div className="flex items-center gap-1 w-28">
+                  <div className="flex items-center gap-1 w-36">
                     <Input
                       type="number"
-                      step="0.1"
+                      step="0.001"
                       min="0"
-                      max="100"
-                      value={it.percentage}
+                      value={it.quantity_kg ?? 0}
                       onChange={(e) => {
                         const updated = [...recipeForm.items];
-                        updated[idx].percentage = parseFloat(e.target.value) || 0;
+                        const quantity = parseFloat(e.target.value) || 0;
+                        const batchSize = parseFloat(recipeForm.batch_size_kg) || 0;
+                        updated[idx].quantity_kg = quantity;
+                        updated[idx].percentage = batchSize > 0 ? (quantity / batchSize) * 100 : 0;
                         setRecipeForm({ ...recipeForm, items: updated });
                       }}
                       className="text-xs text-right font-bold"
                     />
-                    <span className="text-xs font-semibold text-slate-600">%</span>
+                    <span className="text-xs font-semibold text-slate-600">kg</span>
                   </div>
 
                   <button
@@ -1200,16 +1243,17 @@ export function ProductionPage() {
               ))}
             </div>
 
-            {/* Total Percentage Indicator */}
+            {/* Total recipe weight indicator */}
             {(() => {
-              const totalPct = recipeForm.items.reduce((s, it) => s + (Number(it.percentage) || 0), 0);
-              const isValid = Math.abs(totalPct - 100) < 0.01;
+              const totalKg = recipeForm.items.reduce((sum, item) => sum + (Number(item.quantity_kg) || 0), 0);
+              const batchSize = Number(recipeForm.batch_size_kg) || 0;
+              const isValid = batchSize > 0 && Math.abs(totalKg - batchSize) < 0.01;
               return (
                 <div className={`p-2.5 rounded-lg flex justify-between items-center text-xs font-bold ${
                   isValid ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-800 border border-red-200'
                 }`}>
-                  <span>Total Composition:</span>
-                  <span>{totalPct.toFixed(1)}% {isValid ? '(Valid 100%)' : '(Must equal 100%)'}</span>
+                  <span>Total Composition Weight:</span>
+                  <span>{formatWeight(totalKg)} / {formatWeight(batchSize)} {isValid ? '(Valid)' : '(Must equal batch weight)'}</span>
                 </div>
               );
             })()}

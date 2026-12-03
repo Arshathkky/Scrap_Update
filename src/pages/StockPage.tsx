@@ -11,7 +11,11 @@ import { Badge, ConfirmDialog, EmptyState, Spinner } from '@/components/ui/Commo
 import { formatWeight, formatDateTime } from '@/lib/utils';
 import { hasPermission } from '@/lib/permissions';
 
-export function StockPage() {
+interface StockPageProps {
+  onOpenLoad?: (transactionId: string) => void;
+}
+
+export function StockPage({ onOpenLoad }: StockPageProps = {}) {
   const { user, profile } = useAuth();
   const canCreateStock = hasPermission(profile, 'stock', 'create');
   const canDeleteStock = hasPermission(profile, 'stock', 'delete');
@@ -267,7 +271,14 @@ export function StockPage() {
                       {selectedLoadItems.map(({ transaction, item }, index) => (
                         <tr key={`${transaction.id}-${item.id || index}`} className="hover:bg-slate-50">
                           <td className="px-3 py-2 font-semibold text-slate-900">
-                            {transaction.transaction_number}
+                            <button
+                              type="button"
+                              onClick={() => onOpenLoad?.(transaction.id)}
+                              className="text-left font-semibold text-blue-700 hover:text-blue-900 hover:underline"
+                              title="Open collection load details"
+                            >
+                              {transaction.transaction_number}
+                            </button>
                             <span className="block font-normal text-slate-500">{formatDateTime(transaction.created_at)}</span>
                           </td>
                           <td className="px-3 py-2 text-slate-700">{transaction.suppliers?.name ?? '-'}</td>

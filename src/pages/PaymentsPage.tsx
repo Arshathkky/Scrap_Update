@@ -20,7 +20,16 @@ import { Badge, Spinner, EmptyState } from '@/components/ui/Common';
 
 const LOCAL_STORAGE_PAYMENTS_KEY = 'scrap_payments_ledger_v1';
 
-export function PaymentsPage() {
+function referenceId(reference: any): string | null {
+  if (typeof reference === 'string') return reference;
+  return reference?.id || reference?._id?.toString() || null;
+}
+
+interface PaymentsPageProps {
+  onOpenLoad?: (transactionId: string) => void;
+}
+
+export function PaymentsPage({ onOpenLoad }: PaymentsPageProps = {}) {
   const { user, profile } = useAuth();
   const canCreate = hasPermission(profile, 'payments', 'create');
   const [activeTab, setActiveTab] = useState<'vouchers' | 'supplier' | 'lorry' | 'load_analysis'>('vouchers');
@@ -41,6 +50,8 @@ export function PaymentsPage() {
   // Filter states
   const [selectedSupplierFilter, setSelectedSupplierFilter] = useState<string>('all');
   const [selectedVehicleFilter, setSelectedVehicleFilter] = useState<string>('all');
+  const [selectedTransactionFilter, setSelectedTransactionFilter] = useState<string>('all');
+  const [selectedPaymentTypeFilter, setSelectedPaymentTypeFilter] = useState<string>('all');
   const [dateFromFilter, setDateFromFilter] = useState<string>('');
   const [dateToFilter, setDateToFilter] = useState<string>('');
 
@@ -110,16 +121,24 @@ export function PaymentsPage() {
   }
 
   const loadPaymentSummary = useMemo(() => {
-    const map: Record<string, { totalPaidSupplier: number; totalPaidLorry: number }> = {};
+    const map: Record<string, {
+      totalPaidSupplier: number;
+      totalPaidLorry: number;
+      advanceSupplier: number;
+      advanceLorry: number;
+    }> = {};
     payments.forEach((p) => {
-      if (p.transaction_id) {
-        if (!map[p.transaction_id]) {
-          map[p.transaction_id] = { totalPaidSupplier: 0, totalPaidLorry: 0 };
+      const transactionId = referenceId(p.transaction_id);
+      if (transactionId) {
+        if (!map[transactionId]) {
+          map[transactionId] = { totalPaidSupplier: 0, totalPaidLorry: 0, advanceSupplier: 0, advanceLorry: 0 };
         }
         if (p.entity_type === 'supplier') {
-          map[p.transaction_id].totalPaidSupplier += Number(p.amount) || 0;
+          map[transactionId].totalPaidSupplier += Number(p.amount) || 0;
+          if (p.payment_type === 'advance') map[transactionId].advanceSupplier += Number(p.amount) || 0;
         } else {
-          map[p.transaction_id].totalPaidLorry += Number(p.amount) || 0;
+          map[transactionId].totalPaidLorry += Number(p.amount) || 0;
+          if (p.payment_type === 'advance') map[transactionId].advanceLorry += Number(p.amount) || 0;
         }
       }
     });
@@ -128,11 +147,74 @@ export function PaymentsPage() {
 
   const filteredPayments = useMemo(() => {
     return payments
-      .filter((p) => selectedSupplierFilter === 'all' || p.supplier_id === selectedSupplierFilter)
-      .filter((p) => selectedVehicleFilter === 'all' || p.vehicle_id === selectedVehicleFilter)
+      .filter((p) => selectedSupplierFilter === 'all' || referenceId(p.supplier_id) === selectedSupplierFilter)
+      .filter((p) => selectedVehicleFilter === 'all' || referenceId(p.vehicle_id) === selectedVehicleFilter)
+      .filter((p) => selectedTransactionFilter === 'all' || referenceId(p.transaction_id) === selectedTransactionFilter)
+      .filter((p) => selectedPaymentTypeFilter === 'all' || p.payment_type === selectedPaymentTypeFilter)
       .filter((p) => !dateFromFilter || p.payment_date >= dateFromFilter)
       .filter((p) => !dateToFilter || p.payment_date <= dateToFilter);
-  }, [payments, selectedSupplierFilter, selectedVehicleFilter, dateFromFilter, dateToFilter]);
+  }, [payments, selectedSupplierFilter, selectedVehicleFilter, selectedTransactionFilter, selectedPaymentTypeFilter, dateFromFilter, dateToFilter]);
+
+  const settlementRows = useMemo(() => transactions
+    .filter((transaction) => transaction.status === 'finalizing' || transaction.status === 'completed')
+    .filter((transaction) => selectedSupplierFilter === 'all' || referenceId(transaction.supplier_id) === selectedSupplierFilter)
+    .filter((transaction) => selectedVehicleFilter === 'all' || referenceId(transaction.vehicle_id) === selectedVehicleFilter)
+    .filter((transaction) => selectedTransactionFilter === 'all' || transaction.id === selectedTransactionFilter)
+    .filter((transaction) => !dateFromFilter || transaction.request_date.slice(0, 10) >= dateFromFilter)
+    .filter((transaction) => !dateToFilter || transaction.request_date.slice(0, 10) <= dateToFilter)
+    .map((transaction) => {
+      const summary = loadPaymentSummary[transaction.id] || { totalPaidSupplier: 0, totalPaidLorry: 0, advanceSupplier: 0, advanceLorry: 0 };
+      const supplierPayable = Math.max(0, Number(transaction.total_amount) - Number(transaction.hire_cost || 0));
+      const freightPayable = Number(transaction.hire_cost) || 0;
+      return {
+        transaction,
+        supplierPayable,
+        supplierPaid: summary.totalPaidSupplier,
+        supplierDue: Math.max(0, supplierPayable - summary.totalPaidSupplier),
+        supplierAdvance: summary.advanceSupplier,
+        freightPayable,
+        freightPaid: summary.totalPaidLorry,
+        freightDue: Math.max(0, freightPayable - summary.totalPaidLorry),
+        freightAdvance: summary.advanceLorry,
+      };
+    }), [transactions, loadPaymentSummary, selectedSupplierFilter, selectedVehicleFilter, selectedTransactionFilter, dateFromFilter, dateToFilter]);
+
+  const settlementTotals = settlementRows.reduce((totals, row) => ({
+    supplierPayable: totals.supplierPayable + row.supplierPayable,
+    supplierPaid: totals.supplierPaid + row.supplierPaid,
+    supplierDue: totals.supplierDue + row.supplierDue,
+    freightPayable: totals.freightPayable + row.freightPayable,
+    freightPaid: totals.freightPaid + row.freightPaid,
+    freightDue: totals.freightDue + row.freightDue,
+  }), { supplierPayable: 0, supplierPaid: 0, supplierDue: 0, freightPayable: 0, freightPaid: 0, freightDue: 0 });
+
+  const supplierLedgerRows = suppliers.map((supplier) => {
+    const loads = settlementRows.filter((row) => referenceId(row.transaction.supplier_id) === supplier.id);
+    const payable = loads.reduce((sum, row) => sum + row.supplierPayable, 0);
+    const paid = filteredPayments
+      .filter((payment) => payment.entity_type === 'supplier' && referenceId(payment.supplier_id) === supplier.id && referenceId(payment.transaction_id))
+      .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+    const unlinkedAdvance = filteredPayments
+      .filter((payment) => payment.entity_type === 'supplier' && referenceId(payment.supplier_id) === supplier.id && payment.payment_type === 'advance' && !referenceId(payment.transaction_id))
+      .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+    return { supplier, payable, paid, due: Math.max(0, payable - paid), unlinkedAdvance };
+  }).filter((row) => row.payable > 0 || row.paid > 0 || row.unlinkedAdvance > 0);
+
+  const lorryLedgerRows = vehicles.filter((vehicle) => vehicle.type === 'hired').map((vehicle) => {
+    const loads = settlementRows.filter((row) => referenceId(row.transaction.vehicle_id) === vehicle.id);
+    const payable = loads.reduce((sum, row) => sum + row.freightPayable, 0);
+    const paid = filteredPayments
+      .filter((payment) => payment.entity_type === 'hire_lorry' && referenceId(payment.vehicle_id) === vehicle.id && referenceId(payment.transaction_id))
+      .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+    const unlinkedAdvance = filteredPayments
+      .filter((payment) => payment.entity_type === 'hire_lorry' && referenceId(payment.vehicle_id) === vehicle.id && payment.payment_type === 'advance' && !referenceId(payment.transaction_id))
+      .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+    return { vehicle, payable, paid, due: Math.max(0, payable - paid), unlinkedAdvance };
+  }).filter((row) => row.payable > 0 || row.paid > 0 || row.unlinkedAdvance > 0);
+
+  const unallocatedAdvance = filteredPayments
+    .filter((payment) => payment.payment_type === 'advance' && !referenceId(payment.transaction_id))
+    .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
 
   function openRecordPayment(type: PaymentEntityType, prefillTxnId?: string, prefillEntityId?: string) {
     if (!canCreate) return;
@@ -157,8 +239,8 @@ export function PaymentsPage() {
       voucher_no: vocNo,
       payment_date: new Date().toISOString().slice(0, 10),
       entity_type: type,
-      supplier_id: type === 'supplier' ? (prefillEntityId || initialTxn?.supplier_id || '') : '',
-      vehicle_id: type === 'hire_lorry' ? (prefillEntityId || initialTxn?.vehicle_id || '') : '',
+      supplier_id: type === 'supplier' ? (prefillEntityId || referenceId(initialTxn?.supplier_id) || '') : '',
+      vehicle_id: type === 'hire_lorry' ? (prefillEntityId || referenceId(initialTxn?.vehicle_id) || '') : '',
       transaction_id: prefillTxnId || '',
       payment_type: 'part',
       amount,
@@ -206,7 +288,7 @@ export function PaymentsPage() {
       transactions: txn || null,
     };
 
-    await supabase.from('payments').insert({
+    const { error } = await supabase.from('payments').insert({
       payment_number: newPayment.payment_number,
       payment_date: newPayment.payment_date,
       entity_type: newPayment.entity_type,
@@ -221,9 +303,15 @@ export function PaymentsPage() {
       created_by: newPayment.created_by,
     });
 
-    persistPayments([newPayment, ...payments]);
+    if (error) {
+      window.alert(`Could not save payment voucher: ${error.message}`);
+      setSaving(false);
+      return;
+    }
+
     setSaving(false);
     setRecordModalOpen(false);
+    await loadData();
   }
 
   // Parse short & long narration from notes
@@ -303,6 +391,18 @@ export function PaymentsPage() {
           <Truck size={16} />
           <span>Hire Lorry Transport Ledger</span>
         </button>
+
+        <button
+          onClick={() => setActiveTab('load_analysis')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+            activeTab === 'load_analysis'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Scale size={16} />
+          <span>Load Payables</span>
+        </button>
       </div>
 
       {/* Filter Bar */}
@@ -330,6 +430,24 @@ export function PaymentsPage() {
           >
             <option value="all">All Vehicles / Lorries</option>
             {vehicles.map((v) => <option key={v.id} value={v.id}>{v.vehicle_number} ({v.type})</option>)}
+          </Select>
+        </div>
+
+        <div className="w-56">
+          <Select value={selectedTransactionFilter} onChange={(e) => setSelectedTransactionFilter(e.target.value)} className="h-8 text-xs">
+            <option value="all">All Loads</option>
+            {transactions.map((transaction) => (
+              <option key={transaction.id} value={transaction.id}>Load #{transaction.transaction_number}</option>
+            ))}
+          </Select>
+        </div>
+
+        <div className="w-40">
+          <Select value={selectedPaymentTypeFilter} onChange={(e) => setSelectedPaymentTypeFilter(e.target.value)} className="h-8 text-xs">
+            <option value="all">All Voucher Types</option>
+            <option value="advance">Advances</option>
+            <option value="part">Part Payments</option>
+            <option value="full">Full Settlements</option>
           </Select>
         </div>
 
@@ -368,9 +486,9 @@ export function PaymentsPage() {
             </Card>
           ) : (
             filteredPayments.map((p) => {
-              const sup = suppliers.find((s) => s.id === p.supplier_id);
-              const veh = vehicles.find((v) => v.id === p.vehicle_id);
-              const txn = transactions.find((t) => t.id === p.transaction_id);
+              const sup = suppliers.find((s) => s.id === referenceId(p.supplier_id));
+              const veh = vehicles.find((v) => v.id === referenceId(p.vehicle_id));
+              const txn = transactions.find((t) => t.id === referenceId(p.transaction_id));
               const { short, long } = parseNarration(p.notes);
 
               const partyAccount = p.entity_type === 'supplier'
@@ -414,7 +532,9 @@ export function PaymentsPage() {
                     <div>
                       <span className="font-bold text-slate-800">Bill / Load Reference:</span>{' '}
                       {txn ? (
-                        <span className="font-bold text-blue-700">Load #{txn.transaction_number} (Req Date: {formatDate(txn.request_date)})</span>
+                        <button type="button" onClick={() => onOpenLoad?.(txn.id)} className="font-bold text-blue-700 hover:text-blue-900 hover:underline">
+                          Load #{txn.transaction_number} (Req Date: {formatDate(txn.request_date)})
+                        </button>
                       ) : (
                         <span className="text-slate-500 italic">Direct Advance Disbursement (No Load Linked)</span>
                       )}
@@ -495,6 +615,101 @@ export function PaymentsPage() {
             })
           )}
         </div>
+      )}
+
+      {activeTab === 'load_analysis' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <StatCard label="Supplier Payable" value={formatCurrency(settlementTotals.supplierPayable)} icon={<Users size={18} />} />
+            <StatCard label="Supplier Paid / Due" value={`${formatCurrency(settlementTotals.supplierPaid)} / ${formatCurrency(settlementTotals.supplierDue)}`} icon={<DollarSign size={18} />} color="text-emerald-700" />
+            <StatCard label="Hire Payable" value={formatCurrency(settlementTotals.freightPayable)} icon={<Truck size={18} />} color="text-amber-700" />
+            <StatCard label="Hire Paid / Due" value={`${formatCurrency(settlementTotals.freightPaid)} / ${formatCurrency(settlementTotals.freightDue)}`} icon={<CreditCard size={18} />} color="text-amber-700" />
+          </div>
+
+          <Card title="Load Settlement Analysis" subtitle="Balances include finalizing and completed loads. Only payments linked to a load reduce that load’s balance.">
+            {settlementRows.length === 0 ? (
+              <EmptyState icon={<Scale size={36} />} title="No finalized loads match these filters" description="Try another date range, supplier, vehicle, or load filter." />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-left text-slate-600">
+                      <th className="px-3 py-2.5">Load / Supplier</th>
+                      <th className="px-3 py-2.5 text-right">Supplier Payable</th>
+                      <th className="px-3 py-2.5 text-right">Supplier Paid</th>
+                      <th className="px-3 py-2.5 text-right">Supplier Advance</th>
+                      <th className="px-3 py-2.5 text-right">Supplier Due</th>
+                      <th className="px-3 py-2.5 text-right">Hire Payable</th>
+                      <th className="px-3 py-2.5 text-right">Hire Paid</th>
+                      <th className="px-3 py-2.5 text-right">Hire Advance</th>
+                      <th className="px-3 py-2.5 text-right">Hire Due</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {settlementRows.map((row) => {
+                      const supplier = suppliers.find((item) => item.id === referenceId(row.transaction.supplier_id));
+                      return (
+                        <tr key={row.transaction.id} className="hover:bg-slate-50">
+                          <td className="px-3 py-2.5 font-semibold text-slate-900">
+                            <button type="button" onClick={() => onOpenLoad?.(row.transaction.id)} className="font-semibold text-blue-700 hover:text-blue-900 hover:underline">
+                              {row.transaction.transaction_number}
+                            </button>
+                            <span className="block font-normal text-slate-500">{supplier?.name || 'Supplier'} • {formatDate(row.transaction.request_date)}</span>
+                          </td>
+                          <td className="px-3 py-2.5 text-right">{formatCurrency(row.supplierPayable)}</td>
+                          <td className="px-3 py-2.5 text-right text-emerald-700">{formatCurrency(row.supplierPaid)}</td>
+                          <td className="px-3 py-2.5 text-right">{formatCurrency(row.supplierAdvance)}</td>
+                          <td className="px-3 py-2.5 text-right font-bold text-red-700">{formatCurrency(row.supplierDue)}</td>
+                          <td className="px-3 py-2.5 text-right">{formatCurrency(row.freightPayable)}</td>
+                          <td className="px-3 py-2.5 text-right text-emerald-700">{formatCurrency(row.freightPaid)}</td>
+                          <td className="px-3 py-2.5 text-right">{formatCurrency(row.freightAdvance)}</td>
+                          <td className="px-3 py-2.5 text-right font-bold text-red-700">{formatCurrency(row.freightDue)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+          <Card title="Unallocated Advances" subtitle="Advance vouchers without a linked load are listed here and are not deducted from any load balance.">
+            <div className="flex items-center justify-between text-sm">
+              <span className="text-slate-600">Unlinked advance payments in the current voucher filters</span>
+              <strong className="text-slate-900">{formatCurrency(unallocatedAdvance)}</strong>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {activeTab === 'supplier' && (
+        <Card title="Supplier General Ledger" subtitle="Supplier bills, linked payments, unallocated advances, and outstanding balances.">
+          {supplierLedgerRows.length === 0 ? (
+            <EmptyState icon={<Users size={36} />} title="No supplier balances match these filters" description="Supplier balances appear when a load reaches costing finalization or a voucher is recorded." />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b bg-slate-50 text-left text-xs text-slate-600"><th className="px-4 py-3">Supplier</th><th className="px-4 py-3 text-right">Payable</th><th className="px-4 py-3 text-right">Linked Paid</th><th className="px-4 py-3 text-right">Unallocated Advance</th><th className="px-4 py-3 text-right">Balance Due</th></tr></thead>
+                <tbody className="divide-y divide-slate-100">{supplierLedgerRows.map((row) => <tr key={row.supplier.id}><td className="px-4 py-3 font-semibold">{row.supplier.name}</td><td className="px-4 py-3 text-right">{formatCurrency(row.payable)}</td><td className="px-4 py-3 text-right text-emerald-700">{formatCurrency(row.paid)}</td><td className="px-4 py-3 text-right">{formatCurrency(row.unlinkedAdvance)}</td><td className="px-4 py-3 text-right font-bold text-red-700">{formatCurrency(row.due)}</td></tr>)}</tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {activeTab === 'lorry' && (
+        <Card title="Hire Lorry Transport Ledger" subtitle="Freight payable per hired vehicle, linked payments, unallocated advances, and outstanding balances.">
+          {lorryLedgerRows.length === 0 ? (
+            <EmptyState icon={<Truck size={36} />} title="No hire balances match these filters" description="Hire balances appear when finalized loads use a hired vehicle or a hire voucher is recorded." />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b bg-slate-50 text-left text-xs text-slate-600"><th className="px-4 py-3">Vehicle / Lorry</th><th className="px-4 py-3 text-right">Freight Payable</th><th className="px-4 py-3 text-right">Linked Paid</th><th className="px-4 py-3 text-right">Unallocated Advance</th><th className="px-4 py-3 text-right">Balance Due</th></tr></thead>
+                <tbody className="divide-y divide-slate-100">{lorryLedgerRows.map((row) => <tr key={row.vehicle.id}><td className="px-4 py-3 font-semibold">{row.vehicle.vehicle_number}</td><td className="px-4 py-3 text-right">{formatCurrency(row.payable)}</td><td className="px-4 py-3 text-right text-emerald-700">{formatCurrency(row.paid)}</td><td className="px-4 py-3 text-right">{formatCurrency(row.unlinkedAdvance)}</td><td className="px-4 py-3 text-right font-bold text-red-700">{formatCurrency(row.due)}</td></tr>)}</tbody>
+              </table>
+            </div>
+          )}
+        </Card>
       )}
 
       {/* Record Payment / Voucher Modal */}
@@ -606,7 +821,7 @@ export function PaymentsPage() {
               {transactions
                 .filter((tx) => {
                   if (paymentForm.entity_type === 'supplier') {
-                    return !paymentForm.supplier_id || tx.supplier_id === paymentForm.supplier_id;
+                    return !paymentForm.supplier_id || referenceId(tx.supplier_id) === paymentForm.supplier_id;
                   } else {
                     return tx.vehicle_source === 'hired';
                   }

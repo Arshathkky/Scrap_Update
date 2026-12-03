@@ -12,9 +12,36 @@ const supplierTargetSchema = new mongoose.Schema(
       ref: 'ScrapItem',
       default: null,
     },
+    scrap_item_ids: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'ScrapItem' }],
+      default: [],
+    },
     target_kg: {
       type: Number,
       required: true,
+    },
+    target_tiers: {
+      type: [
+        {
+          threshold_kg: { type: Number, required: true },
+          rate_per_kg: { type: Number, required: true },
+        },
+      ],
+      default: [],
+    },
+    item_price: {
+      type: Number,
+      default: 0,
+    },
+    one_to_one_condition: {
+      enabled: { type: Boolean, default: false },
+      paired_scrap_item_id: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'ScrapItem',
+        default: null,
+      },
+      matched_price: { type: Number, default: 0 },
+      unmatched_price: { type: Number, default: 0 },
     },
     period_month: {
       type: String,

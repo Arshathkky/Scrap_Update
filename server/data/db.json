@@ -12,28 +12,51 @@
     {
       "id": "usr-admin-1",
       "email": "admin@scrap.com",
-      "password": "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+      "password": "1234",
       "full_name": "Plant Management Admin",
       "role": "management",
-      "permissions": ["dashboard", "transactions", "payments", "suppliers", "scrap-items", "vehicles", "stock", "production", "targets", "users"],
+      "permissions": [
+        "dashboard",
+        "transactions",
+        "payments",
+        "suppliers",
+        "scrap-items",
+        "vehicles",
+        "stock",
+        "production",
+        "targets",
+        "users"
+      ],
       "created_at": "2026-11-15T09:12:11.450Z"
     },
     {
       "id": "usr-controller-1",
       "email": "controller@scrap.com",
-      "password": "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+      "password": "",
       "full_name": "Chief Scrap Controller",
       "role": "scrap_controller",
-      "permissions": ["dashboard", "transactions", "payments", "suppliers", "scrap-items", "vehicles", "stock"],
+      "permissions": [
+        "dashboard",
+        "transactions",
+        "payments",
+        "suppliers",
+        "scrap-items",
+        "vehicles",
+        "stock"
+      ],
       "created_at": "2026-11-15T09:12:11.451Z"
     },
     {
       "id": "usr-production-1",
       "email": "production@scrap.com",
-      "password": "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+      "password": "",
       "full_name": "Foundry Furnace Supervisor",
       "role": "production",
-      "permissions": ["dashboard", "stock", "production"],
+      "permissions": [
+        "dashboard",
+        "stock",
+        "production"
+      ],
       "created_at": "2026-11-15T09:12:11.451Z"
     }
   ],

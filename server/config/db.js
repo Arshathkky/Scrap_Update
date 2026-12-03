@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { SupplierItemPrice } from '../models/SupplierItemPrice.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +14,43 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/scrap_
 
 let isConnected = false;
 
+async function migrateSupplierItemPricePeriods() {
+  const collection = SupplierItemPrice.collection;
+  const exists = await mongoose.connection.db
+    .listCollections({ name: collection.collectionName }, { nameOnly: true })
+    .hasNext();
+  if (!exists) return;
+
+  const legacyPrices = await collection.find({
+    effective_from: { $exists: false },
+    rate_bands: { $exists: true },
+  }).toArray();
+  for (const legacyPrice of legacyPrices) {
+    const baseBand = Array.isArray(legacyPrice.rate_bands)
+      ? legacyPrice.rate_bands.find((band) => Number(band.min_weight_kg) === 0)
+      : null;
+    if (!baseBand) continue;
+    await collection.updateOne(
+      { _id: legacyPrice._id },
+      {
+        $set: {
+          price_per_kg: Number(baseBand.rate_per_kg),
+          effective_from: legacyPrice.created_at || new Date(0),
+          effective_to: null,
+        },
+      }
+    );
+  }
+
+  const indexes = await collection.indexes();
+  const oldUniqueIndex = indexes.find((index) => index.unique
+    && index.key.supplier_id === 1
+    && index.key.scrap_item_id === 1
+    && Object.keys(index.key).length === 2);
+  if (oldUniqueIndex) await collection.dropIndex(oldUniqueIndex.name);
+  await SupplierItemPrice.createIndexes();
+}
+
 export async function connectDB() {
   if (isConnected) return;
 
@@ -22,6 +60,7 @@ export async function connectDB() {
       serverSelectionTimeoutMS: 15000,
       connectTimeoutMS: 15000,
     });
+    await migrateSupplierItemPricePeriods();
     isConnected = true;
     console.log(`[MongoDB] Connected successfully to: ${conn.connection.host}/${conn.connection.name}`);
   } catch (error) {
