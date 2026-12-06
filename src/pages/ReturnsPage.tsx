@@ -340,7 +340,7 @@ export function ReturnsPage() {
 
       {filtered.length === 0 ? (
         <EmptyState
-          icon={RotateCcw}
+          icon={<RotateCcw size={40} />}
           title="No return loads match your filters"
           description="Try clearing or adjusting the supplier, date range, or status filters."
         />
