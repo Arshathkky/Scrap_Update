@@ -1979,7 +1979,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     setSaving(true);
 
     const stockByItem = items.reduce<Record<string, number>>((totals, item) => {
-      totals[item.scrap_item_id] = (totals[item.scrap_item_id] || 0) + Number(item.payable_weight || 0);
+      totals[item.scrap_item_id] = (totals[item.scrap_item_id] || 0) + Number(item.final_weight || 0);
       return totals;
     }, {});
     const { data: existingMovements, error: movementsError } = await supabase
