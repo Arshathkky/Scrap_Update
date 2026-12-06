@@ -15,12 +15,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/scrap_management';
-const LEGACY_DEMO_USERS = [
-  { email: 'admin@scrap.com', password: 'admin123' },
-  { email: 'controller@scrap.com', password: 'controller123' },
-  { email: 'production@scrap.com', password: 'production123' },
-];
+const MONGODB_URI = process.env.MONGODB_URI;
+// const LEGACY_DEMO_USERS = [
+//   { email: 'admin@scrap.com', password: 'admin123' },
+//   { email: 'controller@scrap.com', password: 'controller123' },
+//   { email: 'production@scrap.com', password: 'production123' },
+// ];
 
 export async function runSeed() {
   console.log(`[Seed] Connecting to MongoDB at ${MONGODB_URI}...`);
