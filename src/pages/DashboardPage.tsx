@@ -34,12 +34,12 @@ export function DashboardPage({ onNavigate }: { onNavigate: (page: PageKey) => v
       setLoading(true);
       const [txRes, supplierRes, stockRes] = await Promise.all([
         supabase.from('transactions').select('*, suppliers(name)').order('created_at', { ascending: false }),
-        supabase.from('suppliers').select('id', { count: 'exact', head: true }),
+        supabase.from('suppliers').select('id'),
         supabase.from('stock_summary').select('*'),
       ]);
 
       setAllTransactions((txRes.data ?? []) as (Transaction & { suppliers?: Supplier })[]);
-      setTotalSuppliers(supplierRes.count ?? 0);
+      setTotalSuppliers((supplierRes.data ?? []).length);
       setStockSummary((stockRes.data ?? []) as StockSummary[]);
       setLoading(false);
     }
