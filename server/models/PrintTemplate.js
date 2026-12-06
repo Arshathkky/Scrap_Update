@@ -16,6 +16,10 @@ const printTemplateSchema = new mongoose.Schema(
       type: [String],
       required: true,
     },
+    selected_fields: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
     created_by: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

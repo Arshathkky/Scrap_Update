@@ -38,6 +38,7 @@ async function migrateSupplierItemPricePeriods() {
           effective_from: legacyPrice.created_at || new Date(0),
           effective_to: null,
         },
+        $unset: { rate_bands: '' },
       }
     );
   }

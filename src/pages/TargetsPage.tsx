@@ -326,7 +326,7 @@ export function TargetsPage({ onOpenLoad }: TargetsPageProps = {}) {
       ? await supabase.from('supplier_item_prices').update(payload).eq('id', editingPrice.id)
       : await supabase.from('supplier_item_prices').insert(payload);
     if (result.error) {
-      setPriceError(result.error.message || 'Could not save this supplier price schedule.');
+      setPriceError(result.error.message || 'Could not save this supplier price period.');
       setSavingPrice(false);
       return;
     }
@@ -748,7 +748,7 @@ export function TargetsPage({ onOpenLoad }: TargetsPageProps = {}) {
               Set a per-kg price for each supplier and item over an effective date range. The load date selects the rate; it is saved with each load and also adds to a qualified target payout.
             </p>
           </div>
-          {canCreate && <Button size="sm" onClick={openAddPriceSchedule}><Plus size={16} /> Add Price Schedule</Button>}
+          {canCreate && <Button size="sm" onClick={openAddPriceSchedule}><Plus size={16} /> Add Price Period</Button>}
         </div>
         {supplierItemPrices.length === 0 ? (
           <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
@@ -756,7 +756,7 @@ export function TargetsPage({ onOpenLoad }: TargetsPageProps = {}) {
           </p>
         ) : (
           <div className="mt-4 divide-y divide-slate-100">
-            {supplierItemPrices.map((price) => {
+            {[...supplierItemPrices].sort((a, b) => b.effective_from.localeCompare(a.effective_from)).map((price) => {
               const supplierName = suppliers.find((supplier) => supplier.id === price.supplier_id)?.name || 'Unknown supplier';
               const itemName = scrapItems.find((item) => item.id === price.scrap_item_id)?.name || 'Unknown item';
               return (
@@ -1227,8 +1227,8 @@ export function TargetsPage({ onOpenLoad }: TargetsPageProps = {}) {
       />
       <ConfirmDialog
         open={canDelete && !!priceDeleteId}
-        title="Delete Supplier Price Schedule"
-        message="Are you sure you want to delete this supplier/item price schedule? Existing load prices will remain unchanged."
+        title="Delete Supplier Price Period"
+        message="Are you sure you want to delete this supplier/item price period? Existing load prices will remain unchanged."
         onConfirm={handleDeletePriceSchedule}
         onCancel={() => setPriceDeleteId(null)}
         confirmLabel="Delete"

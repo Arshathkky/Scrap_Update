@@ -4,6 +4,7 @@ import { AuthPage } from '@/pages/AuthPage';
 import { Layout, PageKey } from '@/components/Layout';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { TransactionsPage } from '@/pages/TransactionsPage';
+import { ReturnsPage } from '@/pages/ReturnsPage';
 import { PaymentsPage } from '@/pages/PaymentsPage';
 import { SuppliersPage } from '@/pages/SuppliersPage';
 import { ScrapItemsPage } from '@/pages/ScrapItemsPage';
@@ -40,6 +41,7 @@ function AppContent() {
   const pages: Record<PageKey, React.ReactNode> = {
     dashboard: <DashboardPage onNavigate={setPage} />,
     transactions: <TransactionsPage initialTransactionId={selectedLoadId} onCloseLoad={() => setSelectedLoadId(null)} />,
+    returns: <ReturnsPage />,
     payments: <PaymentsPage onOpenLoad={openLoad} />,
     suppliers: <SuppliersPage />,
     'scrap-items': <ScrapItemsPage />,

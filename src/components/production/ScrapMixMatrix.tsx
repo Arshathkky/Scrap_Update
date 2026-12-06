@@ -14,7 +14,7 @@ export interface ScrapMixMatrixProps {
 // Default scrap recipe mix per 8,500 kg batch (Exact figures from Image 2)
 export const DEFAULT_RECIPE_MIX = [
   { id: 'mix-1', name: 'CEB Cable', cable_kg: 1500.00, ladder_kg: 0 },
-  { id: 'mix-2', name: 'Scrap - Outside', cable_kg: 5000.00, ladder_kg: 0 },
+  { id: 'mix-2', name: 'Profile', cable_kg: 5000.00, ladder_kg: 0 },
   { id: 'mix-3', name: 'Scrap - CTB Bus Plate', cable_kg: 0, ladder_kg: 4000.00 },
   { id: 'mix-4', name: 'Scrap -Inhouse(Profile Scrap)', cable_kg: 1300.00, ladder_kg: 250.00 },
   { id: 'mix-5', name: 'But End', cable_kg: 450.00, ladder_kg: 0 },
@@ -25,7 +25,9 @@ export const DEFAULT_RECIPE_MIX = [
 ];
 
 function normalizeMaterialName(name: string) {
-  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (normalized === 'scrapoutside') return 'profile';
+  return normalized;
 }
 
 export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixProps) {
@@ -39,6 +41,27 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
 
   // Recipe weights per batch
   const [recipes, setRecipes] = useState(DEFAULT_RECIPE_MIX);
+  const [addMaterialName, setAddMaterialName] = useState<string>('');
+
+  function updateRecipeWeight(id: string, field: 'cable_kg' | 'ladder_kg', value: number) {
+    setRecipes((current) =>
+      current.map((row) => (row.id === id ? { ...row, [field]: Math.max(0, value) } : row)),
+    );
+  }
+
+  function handleAddSubstituteMaterial() {
+    const name = addMaterialName.trim();
+    if (!name) return;
+    if (recipes.some((r) => normalizeMaterialName(r.name) === normalizeMaterialName(name))) {
+      setAddMaterialName('');
+      return;
+    }
+    setRecipes((current) => [
+      ...current,
+      { id: `mix-custom-${Date.now()}`, name, cable_kg: 0, ladder_kg: 0 },
+    ]);
+    setAddMaterialName('');
+  }
   const stockInventory = useMemo(() => {
     const names = new Map<string, string>();
     recipes.forEach((recipe) => names.set(normalizeMaterialName(recipe.name), recipe.name));
@@ -221,10 +244,10 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
               <span className="text-slate-500 font-medium">Cable Batches:</span>
               <input
                 type="number"
-                min="1"
+                min="0"
                 max="500"
                 value={cableBatches}
-                onChange={(e) => setCableBatches(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                onChange={(e) => setCableBatches(Math.max(0, parseInt(e.target.value, 10) || 0))}
                 className="w-16 h-7 text-center font-black bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
               />
             </div>
@@ -232,10 +255,10 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
               <span className="text-slate-500 font-medium">Ladder Batches:</span>
               <input
                 type="number"
-                min="1"
+                min="0"
                 max="500"
                 value={ladderBatches}
-                onChange={(e) => setLadderBatches(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                onChange={(e) => setLadderBatches(Math.max(0, parseInt(e.target.value, 10) || 0))}
                 className="w-16 h-7 text-center font-black bg-slate-50 border border-slate-300 rounded text-slate-900 text-xs"
               />
             </div>
@@ -263,22 +286,45 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
               </tr>
             </thead>
             <tbody>
-              {recipes.map((row, idx) => (
+              {recipes.map((row, idx) => {
+                const rowStock = liveStockMap[normalizeMaterialName(row.name)] ?? 0;
+                return (
                 <tr key={row.id} className="hover:bg-slate-50/70 border-b border-slate-200">
                   <td className="py-1.5 px-3 border-r border-slate-300 font-bold text-slate-900">
-                    {row.name}
+                    <div className="flex items-center justify-between gap-2">
+                      <span>{row.name}</span>
+                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${rowStock <= 0 ? 'bg-red-50 text-red-600' : 'bg-emerald-50 text-emerald-700'}`}>
+                        Stock: {(rowStock * scale).toFixed(0)} {unitLabel}
+                      </span>
+                    </div>
                   </td>
-                  {/* Cable Billet Weight */}
-                  <td className="py-1.5 px-2 border-r border-slate-300 text-right font-medium text-slate-900">
-                    {formatVal(row.cable_kg)}
+                  {/* Cable Billet Weight (editable in kg) */}
+                  <td className="py-1 px-2 border-r border-slate-300 text-right font-medium text-slate-900">
+                    <input
+                      type="number"
+                      min="0"
+                      step="10"
+                      value={row.cable_kg}
+                      onChange={(e) => updateRecipeWeight(row.id, 'cable_kg', parseFloat(e.target.value) || 0)}
+                      aria-label={`${row.name} Cable weight kg`}
+                      className="w-24 h-7 px-2 text-right font-semibold bg-white border border-slate-300 rounded text-slate-900 text-xs"
+                    />
                   </td>
-                  {/* Cable Batches Column (Show 40 on 5th row matching Image 2 or on total) */}
+                  {/* Cable Batches Column */}
                   <td className="py-1.5 px-2 border-r border-slate-300 text-center text-slate-700 font-semibold">
                     {idx === 4 ? `${cableBatches}.00` : '-'}
                   </td>
-                  {/* Ladder Billet Weight */}
-                  <td className="py-1.5 px-2 border-r border-slate-300 text-right font-medium text-slate-900">
-                    {formatVal(row.ladder_kg)}
+                  {/* Ladder Billet Weight (editable in kg) */}
+                  <td className="py-1 px-2 border-r border-slate-300 text-right font-medium text-slate-900">
+                    <input
+                      type="number"
+                      min="0"
+                      step="10"
+                      value={row.ladder_kg}
+                      onChange={(e) => updateRecipeWeight(row.id, 'ladder_kg', parseFloat(e.target.value) || 0)}
+                      aria-label={`${row.name} Ladder weight kg`}
+                      className="w-24 h-7 px-2 text-right font-semibold bg-white border border-slate-300 rounded text-slate-900 text-xs"
+                    />
                   </td>
                   {/* Ladder Batches Column */}
                   <td className="py-1.5 px-2 border-r border-slate-300 text-center text-slate-700 font-semibold">
@@ -293,7 +339,8 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
                     {idx === 4 ? `${Math.max(0, cableBatches - completedBatches)}.00` : '-'}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
 
               {/* TOTAL ROW matching Image 2 */}
               <tr className="bg-[#e2efda] font-black border-t-2 border-b-2 border-slate-400 text-slate-950">
@@ -321,6 +368,26 @@ export function ScrapMixMatrix({ stockSummary, onExecuteBatch }: ScrapMixMatrixP
               </tr>
             </tbody>
           </table>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 text-xs">
+          <span className="font-medium text-slate-600">Substitute / Add scrap item from stock:</span>
+          <select
+            value={addMaterialName}
+            onChange={(e) => setAddMaterialName(e.target.value)}
+            className="h-8 rounded border border-slate-300 bg-white px-2 text-xs text-slate-800"
+          >
+            <option value="">Select scrap item...</option>
+            {stockSummary
+              .filter((s) => !recipes.some((r) => normalizeMaterialName(r.name) === normalizeMaterialName(s.scrap_item_name)))
+              .map((s) => (
+                <option key={s.scrap_item_id} value={s.scrap_item_name}>
+                  {s.scrap_item_name} (Stock: {Number(s.current_stock || 0).toFixed(0)} kg)
+                </option>
+              ))}
+          </select>
+          <Button size="sm" variant="outline" onClick={handleAddSubstituteMaterial} disabled={!addMaterialName}>
+            + Add to Mix
+          </Button>
         </div>
       </Card>
 

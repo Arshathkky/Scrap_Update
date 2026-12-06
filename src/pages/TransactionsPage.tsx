@@ -20,15 +20,148 @@ import { Field, Input, Select, Textarea } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { MultiPartWeighingModal } from '@/components/MultiPartWeighingModal';
 import { hasPermission } from '@/lib/permissions';
+import { exportHtmlElementToPdf } from '@/lib/pdfExport';
 import {
   Plus, ClipboardList, ArrowLeft, Truck, Scale, Package, DollarSign, Download, Eye,
   CheckCircle2, ChevronRight, Trash2, AlertCircle, Calculator, Sparkles,
   Pencil, Check, X, ShieldAlert, Boxes, Target, Factory, ExternalLink, GripVertical,
-  ChevronUp, ChevronDown, Save,
+  ChevronUp, ChevronDown, Save, Filter,
 } from 'lucide-react';
 
 type View = 'list' | 'detail';
-type PrintArea = 'header' | 'weights' | 'costs' | 'traceability';
+type PrintArea = 'header' | 'scale1' | 'item_weights' | 'payable' | 'costs' | 'traceability';
+interface PrintAreaLayout {
+  x: number;
+  y: number;
+  width: number;
+}
+
+type PrintFieldKey =
+  | 'header_vehicle_source'
+  | 'header_supplier'
+  | 'header_received_date'
+  | 'header_vehicle'
+  | 'header_status'
+  | 'scale1_first_weight'
+  | 'scale1_second_weight'
+  | 'scale1_net_weight'
+  | 'scale1_variance'
+  | 'item_weights_count'
+  | 'item_weights_scale2_total'
+  | 'item_weights_scale3_total'
+  | 'item_weights_table'
+  | 'item_weights_supplier_weight'
+  | 'item_weights_scale2_weight'
+  | 'item_weights_deductions'
+  | 'item_weights_parts'
+  | 'payable_hire_cost'
+  | 'payable_total'
+  | 'costs_quantity'
+  | 'costs_price'
+  | 'costs_total'
+  | 'costs_dust'
+  | 'costs_returns'
+  | 'costs_short'
+  | 'costs_grand_total'
+  | 'traceability_supplier'
+  | 'traceability_stock'
+  | 'traceability_target'
+  | 'traceability_production';
+
+const PRINT_AREA_FIELDS: Record<PrintArea, Array<{ key: PrintFieldKey; label: string }>> = {
+  header: [
+    { key: 'header_supplier', label: 'Supplier name' },
+    { key: 'header_received_date', label: 'Received date' },
+    { key: 'header_vehicle', label: 'Vehicle number' },
+    { key: 'header_vehicle_source', label: 'Vehicle source badge' },
+    { key: 'header_status', label: 'Load status badge' },
+  ],
+  scale1: [
+    { key: 'scale1_first_weight', label: 'First weight (Gross)' },
+    { key: 'scale1_second_weight', label: 'Second weight (Tare)' },
+    { key: 'scale1_net_weight', label: 'Scale 1 Net Total Weight' },
+    { key: 'scale1_variance', label: 'Scale 2 vs Scale 1 variance' },
+  ],
+  item_weights: [
+    { key: 'item_weights_count', label: 'Scale 2 items count' },
+    { key: 'item_weights_scale2_total', label: 'Scale 2 item weight total' },
+    { key: 'item_weights_scale3_total', label: 'Scale 3 final weight total' },
+    { key: 'item_weights_table', label: 'Separate item breakdown table' },
+    { key: 'item_weights_supplier_weight', label: 'Supplier stated weight column' },
+    { key: 'item_weights_scale2_weight', label: 'Scale 2 separate weight column' },
+    { key: 'item_weights_deductions', label: 'Dust, bags, return & short' },
+    { key: 'item_weights_parts', label: 'Multi-part weighing details' },
+  ],
+  payable: [
+    { key: 'payable_hire_cost', label: 'Transport hire cost' },
+    { key: 'payable_total', label: 'Load payable total' },
+  ],
+  costs: [
+    { key: 'costs_quantity', label: 'Quantity column' },
+    { key: 'costs_price', label: 'Price/kg column' },
+    { key: 'costs_total', label: 'Amount column' },
+    { key: 'costs_dust', label: 'Dust row' },
+    { key: 'costs_returns', label: 'Return rows' },
+    { key: 'costs_short', label: 'Short rows' },
+    { key: 'costs_grand_total', label: 'Summary grand total row' },
+  ],
+  traceability: [
+    { key: 'traceability_supplier', label: 'Supplier Who Sent' },
+    { key: 'traceability_stock', label: 'Stock Inventory' },
+    { key: 'traceability_target', label: 'Supplier Target Period' },
+    { key: 'traceability_production', label: 'Casting Production' },
+  ],
+};
+
+const DEFAULT_PRINT_FIELDS: Record<PrintFieldKey, boolean> = {
+  header_vehicle_source: true,
+  header_supplier: true,
+  header_received_date: true,
+  header_vehicle: true,
+  header_status: true,
+  scale1_first_weight: true,
+  scale1_second_weight: true,
+  scale1_net_weight: true,
+  scale1_variance: true,
+  item_weights_count: true,
+  item_weights_scale2_total: true,
+  item_weights_scale3_total: true,
+  item_weights_table: true,
+  item_weights_supplier_weight: true,
+  item_weights_scale2_weight: true,
+  item_weights_deductions: true,
+  item_weights_parts: true,
+  payable_hire_cost: true,
+  payable_total: true,
+  costs_quantity: true,
+  costs_price: true,
+  costs_total: true,
+  costs_dust: true,
+  costs_returns: true,
+  costs_short: true,
+  costs_grand_total: true,
+  traceability_supplier: true,
+  traceability_stock: true,
+  traceability_target: true,
+  traceability_production: true,
+};
+
+function normalizePrintFields(saved?: Record<string, boolean> | null): Record<PrintFieldKey, boolean> {
+  if (!saved) return { ...DEFAULT_PRINT_FIELDS };
+  const next = { ...DEFAULT_PRINT_FIELDS };
+  (Object.keys(DEFAULT_PRINT_FIELDS) as PrintFieldKey[]).forEach((key) => {
+    if (typeof saved[key] === 'boolean') next[key] = saved[key];
+  });
+  return next;
+}
+
+const PRINT_CANVAS_WIDTH = 1122;
+const PRINT_CANVAS_MIN_HEIGHT = 794;
+const PRINT_CANVAS_MARGIN = 8;
+const PRINT_DEFAULT_INSET = 24;
+const PRINT_INITIAL_TOP = 38;
+const PRINT_SECTION_GAP = 40;
+const PRINT_MIN_SECTION_WIDTH = 280;
 
 interface PrintLayoutTemplate {
   id: string;
@@ -37,11 +170,13 @@ interface PrintLayoutTemplate {
   selected_areas: PrintArea[];
 }
 
-const PRINT_AREA_ORDER: PrintArea[] = ['header', 'weights', 'costs', 'traceability'];
+const PRINT_AREA_ORDER: PrintArea[] = ['header', 'scale1', 'item_weights', 'payable', 'costs', 'traceability'];
 const PRINT_AREA_LABELS: Record<PrintArea, string> = {
   header: 'Load header',
-  weights: 'Scale readings',
-  costs: 'Cost breakdown',
+  scale1: 'Scale 1: Gross & Tare',
+  item_weights: 'Separate item weights',
+  payable: 'Grand total load payable',
+  costs: 'Load item price summary',
   traceability: 'Traceability details',
 };
 
@@ -50,7 +185,7 @@ const BUILT_IN_PRINT_TEMPLATES: PrintLayoutTemplate[] = [
     id: 'builtin:standard',
     name: 'Load & Cost Sheet',
     areas_order: PRINT_AREA_ORDER,
-    selected_areas: ['header', 'weights', 'costs'],
+    selected_areas: ['header', 'scale1', 'item_weights', 'payable', 'costs'],
   },
   {
     id: 'builtin:full',
@@ -62,7 +197,7 @@ const BUILT_IN_PRINT_TEMPLATES: PrintLayoutTemplate[] = [
     id: 'builtin:weighing',
     name: 'Weighing Sheet',
     areas_order: PRINT_AREA_ORDER,
-    selected_areas: ['header', 'weights'],
+    selected_areas: ['header', 'scale1', 'item_weights'],
   },
   {
     id: 'builtin:costs',
@@ -77,7 +212,9 @@ function isPrintArea(value: string): value is PrintArea {
 }
 
 function normalizePrintOrder(values: string[]): PrintArea[] {
-  const validAreas = values.filter(isPrintArea);
+  const validAreas = values.flatMap((value) => value === 'weights'
+    ? ['scale1', 'item_weights', 'payable'] as PrintArea[]
+    : isPrintArea(value) ? [value] : []);
   return [
     ...new Set(validAreas),
     ...PRINT_AREA_ORDER.filter((area) => !validAreas.includes(area)),
@@ -86,9 +223,12 @@ function normalizePrintOrder(values: string[]): PrintArea[] {
 
 function printSelectionFor(areas: string[]): Record<PrintArea, boolean> {
   const selectedAreas = new Set(areas.filter(isPrintArea));
+  const oldWeightsSelected = areas.includes('weights');
   return {
     header: selectedAreas.has('header'),
-    weights: selectedAreas.has('weights'),
+    scale1: oldWeightsSelected || selectedAreas.has('scale1'),
+    item_weights: oldWeightsSelected || selectedAreas.has('item_weights'),
+    payable: oldWeightsSelected || selectedAreas.has('payable'),
     costs: selectedAreas.has('costs'),
     traceability: selectedAreas.has('traceability'),
   };
@@ -112,6 +252,12 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
   const [transactions, setTransactions] = useState<TransactionRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [supplierFilter, setSupplierFilter] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [exportingListPdf, setExportingListPdf] = useState(false);
+  const listReportRef = useRef<HTMLDivElement>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState({
     custom_name: '',
@@ -158,9 +304,40 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
   }, [initialTransactionId]);
 
   const filtered = useMemo(() => {
-    if (statusFilter === 'all') return transactions;
-    return transactions.filter((t) => t.status === statusFilter);
-  }, [transactions, statusFilter]);
+    const q = searchQuery.trim().toLowerCase();
+    return transactions.filter((t) => {
+      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      const supId = t.suppliers?.id || t.supplier_id;
+      if (supplierFilter !== 'all' && supId !== supplierFilter) return false;
+      const txDate = (t.request_date || t.created_at || '').slice(0, 10);
+      if (dateFrom && txDate < dateFrom) return false;
+      if (dateTo && txDate > dateTo) return false;
+      if (q) {
+        const hay = [t.transaction_number, t.suppliers?.name, t.vehicles?.vehicle_number]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [transactions, statusFilter, supplierFilter, dateFrom, dateTo, searchQuery]);
+
+  const listTotals = useMemo(() => ({
+    finalWeight: filtered.reduce((s, t) => s + Number(t.final_weight || 0), 0),
+    hireCost: filtered.reduce((s, t) => s + Number(t.hire_cost || 0), 0),
+    totalAmount: filtered.reduce((s, t) => s + Number(t.total_amount || 0), 0),
+  }), [filtered]);
+
+  async function handleDownloadListPdf() {
+    if (!listReportRef.current || filtered.length === 0) return;
+    setExportingListPdf(true);
+    try {
+      await exportHtmlElementToPdf(listReportRef.current, 'collection-loads-report');
+    } finally {
+      setExportingListPdf(false);
+    }
+  }
 
   async function handleCreate() {
     if (!canCreate) return;
@@ -276,19 +453,123 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
     <div className="space-y-5 animate-fade-in">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-52 font-medium">
-            <option value="all">All Stages ({transactions.length})</option>
-            {STATUS_FLOW.map((s) => (
-              <option key={s} value={s}>{STATUS_LABELS[s]}</option>
-            ))}
-          </Select>
-          <span className="text-xs text-slate-500 font-medium">
+          <span className="text-sm font-semibold text-slate-800">
             {filtered.length} Loads listed
           </span>
+          <span className="text-xs text-slate-500">
+            • Final Wt: <strong>{formatWeight(listTotals.finalWeight)}</strong> • Total: <strong>{formatCurrency(listTotals.totalAmount)}</strong>
+          </span>
         </div>
-        {canCreate && <Button onClick={() => { loadOptions(); setCreateOpen(true); }}>
-          <Plus size={18} /> New Load Request
-        </Button>}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" onClick={handleDownloadListPdf} disabled={exportingListPdf || filtered.length === 0}>
+            {exportingListPdf ? <Spinner size={16} /> : <Download size={16} />}
+            {exportingListPdf ? 'Generating PDF...' : 'Download PDF Report'}
+          </Button>
+          {canCreate && <Button onClick={() => { loadOptions(); setCreateOpen(true); }}>
+            <Plus size={18} /> New Load Request
+          </Button>}
+        </div>
+      </div>
+
+      <Card>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+              <Filter size={14} className="text-slate-500" />
+              <span>Filter Collection Loads</span>
+            </div>
+            {(statusFilter !== 'all' || supplierFilter !== 'all' || dateFrom || dateTo || searchQuery.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('all');
+                  setSupplierFilter('all');
+                  setDateFrom('');
+                  setDateTo('');
+                  setSearchQuery('');
+                }}
+                className="text-xs text-red-600 hover:underline flex items-center gap-1"
+              >
+                <X size={13} /> Clear filters
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by stage">
+              <option value="all">All Stages ({transactions.length})</option>
+              {STATUS_FLOW.map((s) => (
+                <option key={s} value={s}>{STATUS_LABELS[s]}</option>
+              ))}
+            </Select>
+            <Select value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)} aria-label="Filter by supplier">
+              <option value="all">All Suppliers ({suppliers.length})</option>
+              {suppliers.map((s) => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </Select>
+            <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} aria-label="From date" />
+            <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} aria-label="To date" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search load #, supplier, vehicle..."
+              aria-label="Search loads"
+            />
+          </div>
+        </div>
+      </Card>
+
+      <div className="sr-only" aria-hidden="true">
+        <div ref={listReportRef} className="bg-white p-6 text-slate-900 space-y-4" style={{ width: '1040px' }}>
+          <div className="border-b border-slate-300 pb-3 flex justify-between items-start">
+            <div>
+              <h1 className="text-xl font-bold">Collection Loads Report</h1>
+              <p className="text-xs text-slate-600 mt-1">
+                Stage: <strong>{statusFilter === 'all' ? 'All' : STATUS_LABELS[statusFilter as TransactionStatus]}</strong>
+                {supplierFilter !== 'all' ? ` • Supplier: ${suppliers.find((s) => s.id === supplierFilter)?.name || '-'}` : ''}
+                {dateFrom || dateTo ? ` • Date: ${dateFrom || '...'} to ${dateTo || '...'}` : ''}
+              </p>
+            </div>
+            <p className="text-xs text-slate-500">Generated: {new Date().toLocaleDateString('en-LK')}</p>
+          </div>
+          <table className="w-full text-xs border-collapse border border-slate-300">
+            <thead>
+              <tr className="bg-slate-100 text-left">
+                <th className="border border-slate-300 px-2.5 py-2">Load #</th>
+                <th className="border border-slate-300 px-2.5 py-2">Date</th>
+                <th className="border border-slate-300 px-2.5 py-2">Supplier</th>
+                <th className="border border-slate-300 px-2.5 py-2">Vehicle</th>
+                <th className="border border-slate-300 px-2.5 py-2 text-right">Final Wt</th>
+                <th className="border border-slate-300 px-2.5 py-2 text-right">Freight</th>
+                <th className="border border-slate-300 px-2.5 py-2 text-right">Total Cost</th>
+                <th className="border border-slate-300 px-2.5 py-2">Stage</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((t) => (
+                <tr key={t.id}>
+                  <td className="border border-slate-300 px-2.5 py-2 font-semibold">{t.transaction_number}</td>
+                  <td className="border border-slate-300 px-2.5 py-2">{formatDate(t.request_date)}</td>
+                  <td className="border border-slate-300 px-2.5 py-2">{t.suppliers?.name || '-'}</td>
+                  <td className="border border-slate-300 px-2.5 py-2">{t.vehicles?.vehicle_number || '-'}</td>
+                  <td className="border border-slate-300 px-2.5 py-2 text-right">{t.final_weight ? formatWeight(Number(t.final_weight)) : '-'}</td>
+                  <td className="border border-slate-300 px-2.5 py-2 text-right">{t.hire_cost ? formatCurrency(Number(t.hire_cost)) : '-'}</td>
+                  <td className="border border-slate-300 px-2.5 py-2 text-right font-semibold">{Number(t.total_amount) > 0 ? formatCurrency(Number(t.total_amount)) : '-'}</td>
+                  <td className="border border-slate-300 px-2.5 py-2">{STATUS_LABELS[t.status]}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="bg-slate-100 font-bold">
+                <td className="border border-slate-300 px-2.5 py-2" colSpan={4}>Total ({filtered.length} loads)</td>
+                <td className="border border-slate-300 px-2.5 py-2 text-right">{formatWeight(listTotals.finalWeight)}</td>
+                <td className="border border-slate-300 px-2.5 py-2 text-right">{formatCurrency(listTotals.hireCost)}</td>
+                <td className="border border-slate-300 px-2.5 py-2 text-right">{formatCurrency(listTotals.totalAmount)}</td>
+                <td className="border border-slate-300 px-2.5 py-2"></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
       </div>
 
       {filtered.length === 0 ? (
@@ -489,6 +770,7 @@ function calculateRowShort(row: Pick<ItemEditorRow, 'scale2_weight' | 'supplier_
 }
 
 interface PrintPriceSummaryRow {
+  kind: 'item' | 'dust' | 'return' | 'short';
   label: string;
   quantity: number;
   pricePerKg: number | null;
@@ -501,6 +783,7 @@ function buildPrintPriceSummary(items: TransactionItemWithItem[]) {
     if (quantity <= 0) return [];
     const pricePerKg = Number(item.price_per_kg) || 0;
     return [{
+      kind: 'item' as const,
       label: item.scrap_items?.name ?? 'Scrap item',
       quantity,
       pricePerKg,
@@ -514,6 +797,7 @@ function buildPrintPriceSummary(items: TransactionItemWithItem[]) {
     const paidDustQuantity = paidDust.reduce((sum, item) => sum + Number(item.dust_weight), 0);
     const dustTotal = paidDust.reduce((sum, item) => sum + Number(item.dust_weight) * (Number(item.price_per_kg) || 0), 0);
     rows.push({
+      kind: 'dust',
       label: 'Dust',
       quantity: dustQuantity,
       pricePerKg: paidDustQuantity === dustQuantity && paidDustQuantity > 0 ? dustTotal / paidDustQuantity : null,
@@ -521,14 +805,24 @@ function buildPrintPriceSummary(items: TransactionItemWithItem[]) {
     });
   }
 
-  const returnQuantity = items.reduce((sum, item) => sum + (Number(item.return_weight) || 0), 0);
-  if (returnQuantity > 0) rows.push({ label: 'Return', quantity: returnQuantity, pricePerKg: null, total: null });
+  items.forEach((item) => {
+    const quantity = Number(item.return_weight) || 0;
+    if (quantity <= 0) return;
+    rows.push({
+      kind: 'return',
+      label: `Return - ${item.scrap_items?.name ?? 'Scrap item'}`,
+      quantity,
+      pricePerKg: null,
+      total: null,
+    });
+  });
 
   items.forEach((item) => {
     const quantity = Number(item.short_weight) || 0;
     if (quantity <= 0) return;
     const pricePerKg = Number(item.price_per_kg) || 0;
     rows.push({
+      kind: 'short',
       label: `Short ${item.scrap_items?.name ?? 'Scrap item'}`,
       quantity,
       pricePerKg,
@@ -572,11 +866,30 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   const [stageError, setStageError] = useState<string | null>(null);
   const [printSelection, setPrintSelection] = useState<Record<PrintArea, boolean>>({
     header: true,
-    weights: true,
+    scale1: true,
+    item_weights: true,
+    payable: true,
     costs: true,
     traceability: false,
   });
+  const [printTitles, setPrintTitles] = useState({
+    scale1: 'Scale 1: Weighbridge (Gross & Tare)',
+    item_weights: 'Separate Item Weights',
+    payable: 'Grand Total Load Payable',
+    costs: 'Load Item Price Summary',
+  });
+  const [printPayableOverride, setPrintPayableOverride] = useState('');
+  const [printSummaryOverride, setPrintSummaryOverride] = useState('');
+  const [printValueMessage, setPrintValueMessage] = useState<string | null>(null);
   const [printOrder, setPrintOrder] = useState<PrintArea[]>(PRINT_AREA_ORDER);
+  const [printFields, setPrintFields] = useState<Record<PrintFieldKey, boolean>>(() => ({ ...DEFAULT_PRINT_FIELDS }));
+  const [expandedPrintArea, setExpandedPrintArea] = useState<PrintArea | null>(null);
+  const [previewFieldsOpen, setPreviewFieldsOpen] = useState(false);
+  const [printLayout, setPrintLayout] = useState<Partial<Record<PrintArea, PrintAreaLayout>>>({});
+  const printLayoutRef = useRef<Partial<Record<PrintArea, PrintAreaLayout>>>({});
+  const previewCanvasRef = useRef<HTMLDivElement | null>(null);
+  const previewScrollRef = useRef<HTMLDivElement | null>(null);
+  const previewItemsRef = useRef<Partial<Record<PrintArea, HTMLElement>>>({});
   const [printTemplates, setPrintTemplates] = useState<PrintTemplate[]>([]);
   const [activeTemplateId, setActiveTemplateId] = useState('builtin:standard');
   const [templateName, setTemplateName] = useState('');
@@ -657,37 +970,334 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   }, [profile?.id]);
 
   useEffect(() => {
+    printLayoutRef.current = printLayout;
+  }, [printLayout]);
+
+  useEffect(() => {
     if (!previewOpen || !previewContentRef.current) return;
     const previewContent = previewContentRef.current;
+    const scrollEl = previewScrollRef.current;
+    const prevScrollTop = scrollEl?.scrollTop ?? 0;
+    const prevScrollLeft = scrollEl?.scrollLeft ?? 0;
     setPreviewReady(false);
     previewContent.replaceChildren();
+    previewCanvasRef.current = null;
+    previewItemsRef.current = {};
+
     const sourceRoot = document.getElementById('load-print-root');
     if (!sourceRoot) {
       setPdfError('Could not find the load sheet to preview.');
       return;
     }
 
+    const canvas = document.createElement('div');
+    canvas.className = 'pdf-layout-canvas is-editing';
+    canvas.style.width = `${PRINT_CANVAS_WIDTH}px`;
+    previewContent.appendChild(canvas);
+    previewCanvasRef.current = canvas;
+
+    let nextDefaultY = PRINT_INITIAL_TOP;
+    let canvasBottom = PRINT_CANVAS_MIN_HEIGHT;
+    const savedLayout = printLayoutRef.current;
+    const defaultLayouts: Partial<Record<PrintArea, PrintAreaLayout>> = {};
+    const layoutItems: HTMLElement[] = [];
+
     for (const area of printOrder.filter((item) => printSelection[item])) {
       const source = sourceRoot.querySelector<HTMLElement>(`[data-print-area="${area}"]`);
       if (!source) {
         setPdfError(`Could not find the ${PRINT_AREA_LABELS[area]} section.`);
         previewContent.replaceChildren();
+        previewCanvasRef.current = null;
+        previewItemsRef.current = {};
         return;
       }
+
+      const currentLayout = savedLayout[area];
+      const layout: PrintAreaLayout = currentLayout || {
+        x: PRINT_DEFAULT_INSET,
+        y: nextDefaultY,
+        width: PRINT_CANVAS_WIDTH - PRINT_DEFAULT_INSET * 2,
+      };
+      const item = document.createElement('div');
+      item.className = 'pdf-layout-item';
+      item.dataset.layoutArea = area;
+      item.style.left = `${layout.x}px`;
+      item.style.top = `${layout.y}px`;
+      item.style.width = `${layout.width}px`;
+
+      const dragHandle = document.createElement('button');
+      dragHandle.type = 'button';
+      dragHandle.draggable = false;
+      dragHandle.className = 'pdf-layout-control pdf-layout-drag-handle';
+      dragHandle.dataset.layoutAction = 'move';
+      dragHandle.setAttribute('aria-label', `Drag ${PRINT_AREA_LABELS[area]} to reposition`);
+      dragHandle.title = `Drag to move ${PRINT_AREA_LABELS[area]}`;
+      dragHandle.textContent = `Move: ${PRINT_AREA_LABELS[area]}`;
+
       const section = source.cloneNode(true) as HTMLElement;
       section.classList.remove('print-hidden');
-      section.querySelectorAll('.no-print, button, input, select').forEach((element) => element.remove());
-      previewContent.appendChild(section);
+      section.querySelectorAll('.no-print, .print-field-hidden, button, input, select').forEach((element) => element.remove());
+      section.querySelectorAll('table').forEach((table) => {
+        const headCols = table.querySelectorAll('thead tr th').length;
+        table.querySelectorAll<HTMLTableCellElement>('[data-print-full-colspan]').forEach((cell) => {
+          if (headCols > 0) cell.colSpan = headCols;
+        });
+        const totalLabelCell = table.querySelector<HTMLTableCellElement>('[data-print-total-label]');
+        const totalValueCell = table.querySelector<HTMLTableCellElement>('[data-print-total-value]');
+        if (totalLabelCell && headCols > 0) {
+          if (headCols === 1 && totalValueCell) {
+            totalLabelCell.colSpan = 1;
+            totalLabelCell.textContent = `Total: ${totalValueCell.textContent || ''}`;
+            totalValueCell.remove();
+          } else {
+            totalLabelCell.colSpan = Math.max(1, headCols - (totalValueCell ? 1 : 0));
+          }
+        }
+      });
+
+      const resizeHandle = document.createElement('button');
+      resizeHandle.type = 'button';
+      resizeHandle.draggable = false;
+      resizeHandle.className = 'pdf-layout-control pdf-layout-resize-handle';
+      resizeHandle.dataset.layoutAction = 'resize';
+      resizeHandle.setAttribute('aria-label', `Resize ${PRINT_AREA_LABELS[area]} width`);
+      resizeHandle.title = `Drag bottom-right handle to resize ${PRINT_AREA_LABELS[area]} width`;
+
+      item.append(dragHandle, section, resizeHandle);
+      canvas.appendChild(item);
+      layoutItems.push(item);
+      previewItemsRef.current[area] = item;
+
+      const sectionHeight = Math.max(80, item.scrollHeight);
+      if (!currentLayout) {
+        defaultLayouts[area] = { ...layout, width: item.offsetWidth };
+      }
+      nextDefaultY = Math.max(nextDefaultY, layout.y + sectionHeight + PRINT_SECTION_GAP);
+      canvasBottom = Math.max(canvasBottom, layout.y + sectionHeight + PRINT_SECTION_GAP);
+    }
+
+    canvas.style.height = `${canvasBottom}px`;
+    if (Object.keys(defaultLayouts).length > 0) {
+      setPrintLayout((current) => ({ ...defaultLayouts, ...current }));
+    }
+
+    let activePointer: {
+      pointerId: number;
+      handle: HTMLElement;
+      area: PrintArea;
+      mode: 'move' | 'resize';
+      item: HTMLElement;
+      startX: number;
+      startY: number;
+      x: number;
+      y: number;
+      width: number;
+    } | null = null;
+
+    const updateCanvasHeight = () => {
+      const bottom = layoutItems.reduce(
+        (max, el) => Math.max(max, el.offsetTop + el.scrollHeight + PRINT_SECTION_GAP),
+        PRINT_CANVAS_MIN_HEIGHT,
+      );
+      canvas.style.height = `${bottom}px`;
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (!activePointer || event.pointerId !== activePointer.pointerId) return;
+      const deltaX = event.clientX - activePointer.startX;
+      const deltaY = event.clientY - activePointer.startY;
+      if (activePointer.mode === 'move') {
+        const maxX = Math.max(
+          PRINT_CANVAS_MARGIN,
+          PRINT_CANVAS_WIDTH - activePointer.width - PRINT_CANVAS_MARGIN,
+        );
+        const x = Math.round(Math.max(PRINT_CANVAS_MARGIN, Math.min(maxX, activePointer.x + deltaX)));
+        const y = Math.round(Math.max(PRINT_INITIAL_TOP, activePointer.y + deltaY));
+        activePointer.item.style.left = `${x}px`;
+        activePointer.item.style.top = `${y}px`;
+      } else {
+        const maxWidth = Math.max(
+          PRINT_MIN_SECTION_WIDTH,
+          PRINT_CANVAS_WIDTH - activePointer.x - PRINT_CANVAS_MARGIN,
+        );
+        const width = Math.round(Math.max(
+          PRINT_MIN_SECTION_WIDTH,
+          Math.min(maxWidth, activePointer.width + deltaX),
+        ));
+        activePointer.item.style.width = `${width}px`;
+      }
+      updateCanvasHeight();
+    };
+
+    const finishPointer = (event: PointerEvent) => {
+      if (!activePointer || event.pointerId !== activePointer.pointerId) return;
+      const { area, item, handle, pointerId } = activePointer;
+      activePointer = null;
+      item.classList.remove('is-dragging');
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) {
+          handle.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if capture already released
+      }
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', finishPointer);
+      window.removeEventListener('pointercancel', finishPointer);
+
+      const nextEntry: PrintAreaLayout = {
+        x: item.offsetLeft,
+        y: item.offsetTop,
+        width: item.offsetWidth,
+      };
+      setPrintLayout((current) => ({
+        ...current,
+        [area]: nextEntry,
+      }));
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const handle = event.target.closest<HTMLElement>('[data-layout-action]');
+      const item = handle?.closest<HTMLElement>('[data-layout-area]');
+      const area = item?.dataset.layoutArea;
+      const mode = handle?.dataset.layoutAction;
+      if (
+        event.button !== 0
+        || !handle
+        || !item
+        || !area
+        || !isPrintArea(area)
+        || (mode !== 'move' && mode !== 'resize')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      try {
+        handle.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic or unsupported PointerEvents may not support capture
+      }
+      item.classList.add('is-dragging');
+      activePointer = {
+        pointerId: event.pointerId,
+        handle,
+        area,
+        mode,
+        item,
+        startX: event.clientX,
+        startY: event.clientY,
+        x: item.offsetLeft,
+        y: item.offsetTop,
+        width: item.offsetWidth,
+      };
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', finishPointer);
+      window.addEventListener('pointercancel', finishPointer);
+    };
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    if (scrollEl) {
+      scrollEl.scrollTop = prevScrollTop;
+      scrollEl.scrollLeft = prevScrollLeft;
     }
     setPdfError(null);
-    setPreviewReady(previewContent.childElementCount > 0);
-  }, [previewOpen, printOrder, printSelection]);
+    setPreviewReady(layoutItems.length > 0);
+
+    return () => {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', finishPointer);
+      window.removeEventListener('pointercancel', finishPointer);
+      previewCanvasRef.current = null;
+      previewItemsRef.current = {};
+    };
+  }, [previewOpen, printOrder, printSelection, printFields, printTitles, printPayableOverride, printSummaryOverride]);
+
+  useEffect(() => {
+    if (!previewOpen || !previewCanvasRef.current) return;
+    const canvas = previewCanvasRef.current;
+    let nextDefaultY = PRINT_INITIAL_TOP;
+    let canvasBottom = PRINT_CANVAS_MIN_HEIGHT;
+    const missingDefaults: Partial<Record<PrintArea, PrintAreaLayout>> = {};
+
+    for (const area of printOrder.filter((item) => printSelection[item])) {
+      const item = previewItemsRef.current[area];
+      if (!item) continue;
+      const currentLayout = printLayout[area];
+      const layout: PrintAreaLayout = currentLayout || {
+        x: PRINT_DEFAULT_INSET,
+        y: nextDefaultY,
+        width: PRINT_CANVAS_WIDTH - PRINT_DEFAULT_INSET * 2,
+      };
+      item.style.left = `${layout.x}px`;
+      item.style.top = `${layout.y}px`;
+      item.style.width = `${layout.width}px`;
+
+      const sectionHeight = Math.max(80, item.scrollHeight);
+      if (!currentLayout) {
+        missingDefaults[area] = { ...layout, width: item.offsetWidth };
+      }
+      nextDefaultY = Math.max(nextDefaultY, layout.y + sectionHeight + PRINT_SECTION_GAP);
+      canvasBottom = Math.max(canvasBottom, layout.y + sectionHeight + PRINT_SECTION_GAP);
+    }
+
+    canvas.style.height = `${canvasBottom}px`;
+    if (Object.keys(missingDefaults).length > 0) {
+      setPrintLayout((current) => ({ ...missingDefaults, ...current }));
+    }
+  }, [previewOpen, printLayout, printOrder, printSelection]);
 
   const status = tx?.status;
   const currentStepIndex = status ? STATUS_FLOW.indexOf(status) : -1;
 
   function printAreaClass(area: PrintArea) {
     return `print-section${printSelection[area] ? '' : ' print-hidden'}`;
+  }
+
+  function printFieldClass(field: PrintFieldKey) {
+    return printFields[field] ? '' : 'print-field-hidden';
+  }
+
+  function togglePrintField(field: PrintFieldKey, checked: boolean) {
+    setPrintFields((current) => ({ ...current, [field]: checked }));
+    setActiveTemplateId('custom');
+    setPdfError(null);
+  }
+
+  function setAreaFieldsAll(area: PrintArea, checked: boolean) {
+    const updates: Partial<Record<PrintFieldKey, boolean>> = {};
+    PRINT_AREA_FIELDS[area].forEach(({ key }) => {
+      updates[key] = checked;
+    });
+    setPrintFields((current) => ({ ...current, ...updates }));
+    setActiveTemplateId('custom');
+    setPdfError(null);
+  }
+
+  async function handleSavePrintPayable() {
+    const amount = Number(printPayableOverride);
+    if (!tx || !canEdit || !printPayableOverride.trim() || !Number.isFinite(amount) || amount < 0) {
+      setPrintValueMessage('Enter a valid non-negative payable total before saving.');
+      return;
+    }
+
+    setSaving(true);
+    setPrintValueMessage(null);
+    const { error } = await supabase.from('transactions')
+      .update({ total_amount: amount })
+      .eq('id', transactionId);
+    if (error) {
+      setPrintValueMessage(error.message || 'Could not save the payable total.');
+      setSaving(false);
+      return;
+    }
+
+    setTx({ ...tx, total_amount: amount });
+    setPrintPayableOverride('');
+    setPrintValueMessage('Payable total saved to the load.');
+    setSaving(false);
   }
 
   function applyPrintTemplate(templateId: string) {
@@ -700,6 +1310,8 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     if (!template) return;
     setPrintOrder(normalizePrintOrder(template.areas_order));
     setPrintSelection(printSelectionFor(template.selected_areas));
+    setPrintFields(normalizePrintFields('selected_fields' in template ? template.selected_fields : null));
+    setPrintLayout({});
     setActiveTemplateId(templateId);
     setTemplateError(null);
     setPdfError(null);
@@ -716,6 +1328,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       next.splice(destinationIndex, 0, movedArea);
       return next;
     });
+    setPrintLayout({});
     setActiveTemplateId('custom');
   }
 
@@ -739,6 +1352,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       name,
       areas_order: printOrder,
       selected_areas: printOrder.filter((area) => printSelection[area]),
+      selected_fields: printFields,
     });
     if (error) {
       setTemplateError(error.message || 'Could not save this print template.');
@@ -777,6 +1391,13 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       setPdfError('Select at least one print area.');
       return;
     }
+    if (
+      [printPayableOverride, printSummaryOverride].some((value) =>
+        value.trim() !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0))
+    ) {
+      setPdfError('Enter valid non-negative amounts for the print total overrides.');
+      return;
+    }
     setPdfError(null);
     setPreviewReady(false);
     setPreviewOpen(true);
@@ -788,6 +1409,10 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       setPdfError('The preview is not ready to download.');
       return;
     }
+    const exportContent = previewContent.cloneNode(true) as HTMLElement;
+    exportContent.querySelectorAll('.pdf-layout-control').forEach((control) => control.remove());
+    exportContent.querySelectorAll('.is-editing').forEach((el) => el.classList.remove('is-editing'));
+    exportContent.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
     const filename = tx.transaction_number
       .trim()
       .replace(/[<>:"|?*\\]/g, '-')
@@ -803,7 +1428,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         image: { type: 'jpeg', quality: 0.98 },
         html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', windowWidth: 1200, scrollY: 0 },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' },
-      }).from(previewContent).save();
+      }).from(exportContent).save();
     } catch (error) {
       console.error('Failed to generate load PDF:', error);
       setPdfError(error instanceof Error ? error.message : 'Could not generate the load PDF.');
@@ -1485,6 +2110,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
 
   const totalItemFinalWeight = items.reduce((s, i) => s + Number(i.final_weight || 0), 0);
   const totalItemScale2Weight = items.reduce((s, i) => s + Number(i.scale2_weight ?? i.supplier_weight ?? 0), 0);
+  const totalSupplierStatedWeight = items.reduce((s, i) => s + Number(i.supplier_weight || 0), 0);
   const totalItemBagWeight = items.reduce((s, i) => s + Number(i.bag_weight || 0), 0);
   const printPriceSummary = buildPrintPriceSummary(items);
   const scale1NetWeight = Number(tx.common_weight || 0);
@@ -1551,59 +2177,162 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
           Select the areas to include, then drag them into the order you want in the PDF.
           {templatesLoading ? ' Loading saved templates...' : ''}
         </p>
-        <div className="grid gap-2 sm:grid-cols-2">
-          {printOrder.map((area, index) => (
-            <div
-              key={area}
-              draggable
-              onDragStart={(event) => {
-                event.dataTransfer.setData('text/plain', area);
-                event.dataTransfer.effectAllowed = 'move';
-              }}
-              onDragOver={(event) => {
-                event.preventDefault();
-                event.dataTransfer.dropEffect = 'move';
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                const draggedArea = event.dataTransfer.getData('text/plain');
-                if (isPrintArea(draggedArea)) movePrintArea(draggedArea, index);
-              }}
-              className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2"
-            >
-              <GripVertical size={16} className="shrink-0 cursor-grab text-slate-400" aria-hidden="true" />
-              <label className="flex min-w-0 flex-1 items-center gap-2 text-sm text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={printSelection[area]}
-                  onChange={(event) => {
-                    setPrintSelection((current) => ({ ...current, [area]: event.target.checked }));
-                    setActiveTemplateId('custom');
-                    setPdfError(null);
-                  }}
-                />
-                <span>{PRINT_AREA_LABELS[area]}</span>
-              </label>
-              <button
-                type="button"
-                onClick={() => movePrintArea(area, index - 1)}
-                disabled={index === 0}
-                className="rounded p-1 text-slate-500 hover:bg-white disabled:opacity-30"
-                aria-label={`Move ${PRINT_AREA_LABELS[area]} up`}
-              >
-                <ChevronUp size={15} />
-              </button>
-              <button
-                type="button"
-                onClick={() => movePrintArea(area, index + 1)}
-                disabled={index === printOrder.length - 1}
-                className="rounded p-1 text-slate-500 hover:bg-white disabled:opacity-30"
-                aria-label={`Move ${PRINT_AREA_LABELS[area]} down`}
-              >
-                <ChevronDown size={15} />
-              </button>
-            </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {([
+            ['scale1', 'Scale 1 section title'],
+            ['item_weights', 'Separate item weights title'],
+            ['payable', 'Payable section title'],
+            ['costs', 'Price summary title'],
+          ] as const).map(([field, label]) => (
+            <label key={field} className="space-y-1 text-xs font-medium text-slate-600">
+              {label}
+              <Input
+                value={printTitles[field]}
+                maxLength={80}
+                onChange={(event) => setPrintTitles((current) => ({ ...current, [field]: event.target.value }))}
+                aria-label={label}
+              />
+            </label>
           ))}
+          <label className="space-y-1 text-xs font-medium text-slate-600">
+            Payable total (print override)
+            <Input
+              type="number"
+              min="0"
+              step="0.01"
+              value={printPayableOverride}
+              onChange={(event) => {
+                setPrintPayableOverride(event.target.value);
+                setPrintValueMessage(null);
+              }}
+              placeholder={String(Number(tx.total_amount) || 0)}
+              aria-label="Payable total print override"
+            />
+          </label>
+          <label className="space-y-1 text-xs font-medium text-slate-600">
+            Price summary total (print only)
+            <Input
+              type="number"
+              min="0"
+              step="0.01"
+              value={printSummaryOverride}
+              onChange={(event) => {
+                setPrintSummaryOverride(event.target.value);
+                setPrintValueMessage(null);
+              }}
+              placeholder={String(printPriceSummary.totalAmount)}
+              aria-label="Price summary total print override"
+            />
+          </label>
+          {canEdit && (
+            <div className="flex items-end">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={handleSavePrintPayable}
+                disabled={saving || !printPayableOverride.trim()}
+              >
+                <Save size={15} /> Save payable to load
+              </Button>
+            </div>
+          )}
+        </div>
+        <p className="text-xs text-slate-500">
+          Edits appear in this printout only unless you save the payable total. The item price summary total is a print-only override; item prices and amounts remain unchanged.
+        </p>
+        {printValueMessage && <p className="text-sm text-slate-600" role="status">{printValueMessage}</p>}
+        <div className="grid gap-2 sm:grid-cols-2">
+          {printOrder.map((area, index) => {
+            const areaFields = PRINT_AREA_FIELDS[area];
+            const enabledFieldCount = areaFields.filter(({ key }) => printFields[key]).length;
+            const isExpanded = expandedPrintArea === area;
+            return (
+              <div
+                key={area}
+                draggable
+                onDragStart={(event) => {
+                  event.dataTransfer.setData('text/plain', area);
+                  event.dataTransfer.effectAllowed = 'move';
+                }}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  const draggedArea = event.dataTransfer.getData('text/plain');
+                  if (isPrintArea(draggedArea)) movePrintArea(draggedArea, index);
+                }}
+                className="rounded-lg border border-slate-200 bg-slate-50 p-2"
+              >
+                <div className="flex items-center gap-2">
+                  <GripVertical size={16} className="shrink-0 cursor-grab text-slate-400" aria-hidden="true" />
+                  <label className="flex min-w-0 flex-1 items-center gap-2 text-sm text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={printSelection[area]}
+                      onChange={(event) => {
+                        setPrintSelection((current) => ({ ...current, [area]: event.target.checked }));
+                        setActiveTemplateId('custom');
+                        setPdfError(null);
+                      }}
+                    />
+                    <span>{PRINT_AREA_LABELS[area]}</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedPrintArea((current) => (current === area ? null : area))}
+                    className="rounded px-2 py-1 text-xs font-medium text-slate-600 hover:bg-white border border-transparent hover:border-slate-200"
+                  >
+                    Fields ({enabledFieldCount}/{areaFields.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => movePrintArea(area, index - 1)}
+                    disabled={index === 0}
+                    className="rounded p-1 text-slate-500 hover:bg-white disabled:opacity-30"
+                    aria-label={`Move ${PRINT_AREA_LABELS[area]} up`}
+                  >
+                    <ChevronUp size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => movePrintArea(area, index + 1)}
+                    disabled={index === printOrder.length - 1}
+                    className="rounded p-1 text-slate-500 hover:bg-white disabled:opacity-30"
+                    aria-label={`Move ${PRINT_AREA_LABELS[area]} down`}
+                  >
+                    <ChevronDown size={15} />
+                  </button>
+                </div>
+                {isExpanded && (
+                  <div className="mt-2 border-t border-slate-200 pt-2 pl-6 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>Data to print in this section</span>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => setAreaFieldsAll(area, true)} className="text-emerald-600 hover:underline">All</button>
+                        <span>|</span>
+                        <button type="button" onClick={() => setAreaFieldsAll(area, false)} className="text-red-500 hover:underline">None</button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {areaFields.map(({ key, label }) => (
+                        <label key={key} className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={printFields[key]}
+                            onChange={(event) => togglePrintField(key, event.target.checked)}
+                            className="rounded accent-emerald-600"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <Button
@@ -1622,10 +2351,14 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         open={previewOpen}
         onClose={() => setPreviewOpen(false)}
         title="Print Preview"
-        subtitle="Review the selected areas and their order before downloading."
-        size="xl"
+        subtitle="Drag a section's move handle to position it. Drag its bottom-right handle to resize its width."
+        size="full"
         footer={
           <>
+            <Button variant="outline" onClick={() => setPreviewFieldsOpen((open) => !open)}>
+              {previewFieldsOpen ? 'Hide field options' : 'Edit printed fields'}
+            </Button>
+            <Button variant="outline" onClick={() => setPrintLayout({})}>Reset layout</Button>
             <Button variant="outline" onClick={() => setPreviewOpen(false)}>Back to layout</Button>
             <Button onClick={handleDownloadPdf} disabled={downloadingPdf || !previewReady}>
               {downloadingPdf ? <Spinner size={16} /> : <Download size={16} />}
@@ -1634,8 +2367,58 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
           </>
         }
       >
-        <div className="max-h-[65vh] overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3">
-          <div ref={previewContentRef} className="pdf-preview-content mx-auto space-y-4 bg-white p-4" />
+        {previewFieldsOpen && (
+          <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-semibold text-slate-700">Choose which sections &amp; fields print in the PDF</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setPrintFields({ ...DEFAULT_PRINT_FIELDS });
+                  setActiveTemplateId('custom');
+                }}
+                className="text-xs text-emerald-600 hover:underline font-medium"
+              >
+                Enable all fields
+              </button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {printOrder.map((area) => (
+                <div key={area} className="rounded-md border border-slate-200 bg-white p-2 space-y-1.5">
+                  <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={printSelection[area]}
+                      onChange={(event) => {
+                        setPrintSelection((current) => ({ ...current, [area]: event.target.checked }));
+                        setActiveTemplateId('custom');
+                        setPdfError(null);
+                      }}
+                    />
+                    <span>{PRINT_AREA_LABELS[area]}</span>
+                  </label>
+                  {printSelection[area] && (
+                    <div className="pl-4 space-y-1">
+                      {PRINT_AREA_FIELDS[area].map(({ key, label }) => (
+                        <label key={key} className="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={printFields[key]}
+                            onChange={(event) => togglePrintField(key, event.target.checked)}
+                            className="rounded accent-emerald-600"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div ref={previewScrollRef} className="max-h-[65vh] overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3">
+          <div ref={previewContentRef} className="pdf-preview-content mx-auto bg-white" />
         </div>
         {pdfError && <p className="mt-3 text-sm text-red-600" role="alert">{pdfError}</p>}
       </Modal>
@@ -1685,12 +2468,20 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                   )}
                 </div>
               )}
-              <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">
+              <span className={`text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold ${printFieldClass('header_vehicle_source')}`}>
                 {VEHICLE_SOURCE_LABELS[tx.vehicle_source]}
               </span>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Sent by <strong className="text-slate-800">{tx.suppliers?.name}</strong> • Received {formatDate(tx.request_date)} • Vehicle {tx.vehicles?.vehicle_number || 'not assigned'}
+            <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className={printFieldClass('header_supplier')}>
+                Sent by <strong className="text-slate-800">{tx.suppliers?.name}</strong>
+              </span>
+              <span className={printFieldClass('header_received_date')}>
+                • Received {formatDate(tx.request_date)}
+              </span>
+              <span className={printFieldClass('header_vehicle')}>
+                • Vehicle {tx.vehicles?.vehicle_number || 'not assigned'}
+              </span>
             </p>
             <div className="no-print mt-2 flex flex-wrap items-center gap-2 text-xs">
               <span className="font-medium text-slate-600">Load date (used for target progress):</span>
@@ -1755,7 +2546,9 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
               <ShieldAlert size={14} className="text-amber-600" /> View Only
             </span>
           )}
-          <Badge className={STATUS_COLORS[tx.status]}>{STATUS_LABELS[tx.status]}</Badge>
+          <div className={printFieldClass('header_status')}>
+            <Badge className={STATUS_COLORS[tx.status]}>{STATUS_LABELS[tx.status]}</Badge>
+          </div>
         </div>
       </div>
 
@@ -1860,26 +2653,26 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         {stageError && <p className="mt-3 text-sm text-red-600" role="alert">{stageError}</p>}
       </Card>
 
-      {/* Two Scales & Weighbridge Comparison Cards */}
-      <div data-print-area="weights" className={`${printAreaClass('weights')} weights-print-grid grid grid-cols-1 md:grid-cols-2 gap-5`}>
+      <div className="space-y-5">
         {/* Scale 1: Weighbridge Gross/Tare */}
-        <Card title="Scale 1: Weighbridge (Gross & Tare)">
+        <div data-print-area="scale1" className={printAreaClass('scale1')}>
+        <Card title={printTitles.scale1}>
           <div className="space-y-3">
-            <div className="flex justify-between text-sm">
+            <div className={`flex justify-between text-sm ${printFieldClass('scale1_first_weight')}`}>
               <span className="text-slate-500">First Weight (Gross with vehicle):</span>
               <span className="font-semibold text-slate-900">{tx.first_weight ? formatWeight(Number(tx.first_weight)) : '-'}</span>
             </div>
-            <div className="flex justify-between text-sm">
+            <div className={`flex justify-between text-sm ${printFieldClass('scale1_second_weight')}`}>
               <span className="text-slate-500">Second Weight (Tare after unloading):</span>
               <span className="font-semibold text-slate-900">{tx.second_weight ? formatWeight(Number(tx.second_weight)) : '-'}</span>
             </div>
-            <div className="flex justify-between text-sm pt-2 border-t border-slate-100">
+            <div className={`flex justify-between text-sm pt-2 border-t border-slate-100 ${printFieldClass('scale1_net_weight')}`}>
               <span className="font-bold text-slate-700">Scale 1 Net Total Weight:</span>
               <span className="font-black text-slate-900 text-base">{tx.common_weight ? formatWeight(Number(tx.common_weight)) : '-'}</span>
             </div>
 
             {totalItemScale2Weight > 0 && scale1NetWeight > 0 && (
-              <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-xs flex justify-between items-center text-blue-900">
+              <div className={`p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-xs flex justify-between items-center text-blue-900 ${printFieldClass('scale1_variance')}`}>
                 <span>Scale 2 item total ({formatWeight(totalItemScale2Weight)}) vs Scale 1:</span>
                 <span className="font-bold">
                   {scale1Variance >= 0 ? `+${formatWeight(scale1Variance)}` : formatWeight(scale1Variance)}
@@ -1888,55 +2681,70 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
             )}
           </div>
         </Card>
+        </div>
 
         {/* Per-item Scale 2 and Scale 3 overview */}
-        <Card title="Separate Item Weights">
+        <div data-print-area="item_weights" className={printAreaClass('item_weights')}>
+        <Card title={printTitles.item_weights}>
           <div className="space-y-3">
-            <div className="flex justify-between text-sm">
+            <div className={`flex justify-between text-sm ${printFieldClass('item_weights_count')}`}>
               <span className="text-slate-500">Scale 2 Items Recorded:</span>
               <span className="font-bold text-slate-900">{items.length} Materials</span>
             </div>
-            <div className="flex justify-between text-sm">
+            <div className={`flex justify-between text-sm ${printFieldClass('item_weights_scale2_total')}`}>
               <span className="text-slate-500">Scale 2 item weight total:</span>
               <span className="font-bold text-slate-900">{formatWeight(totalItemScale2Weight)}</span>
             </div>
-            <div className="flex justify-between text-sm">
+            <div className={`flex justify-between text-sm ${printFieldClass('item_weights_scale3_total')}`}>
               <span className="text-slate-500">Scale 3 final weight total:</span>
               <span className="font-black text-slate-900 text-base">{formatWeight(totalItemFinalWeight)}</span>
             </div>
-            <div className="flex justify-between text-sm pt-2 border-t border-slate-100">
-              <span className="font-medium text-slate-600">Transport Hire Cost:</span>
-              <span className="font-bold text-amber-700">{tx.hire_cost ? formatCurrency(Number(tx.hire_cost)) : formatCurrency(0)}</span>
-            </div>
-            <div className="flex justify-between text-sm">
-              <span className="font-bold text-slate-800">Grand Total Load Payable:</span>
-              <span className="font-black text-emerald-700 text-base">{formatCurrency(Number(tx.total_amount))}</span>
-            </div>
             {items.length === 0 ? (
-              <p className="border-t border-slate-100 pt-3 text-xs text-slate-400">No separate item weights recorded yet.</p>
+              <p className={`border-t border-slate-100 pt-3 text-xs text-slate-400 ${printFieldClass('item_weights_table')}`}>No separate item weights recorded yet.</p>
             ) : (
-              <div className="overflow-x-auto border-t border-slate-100 pt-3">
+              <div className={`overflow-x-auto border-t border-slate-100 pt-3 ${printFieldClass('item_weights_table')}`}>
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-slate-500">
                       <th className="py-2 pr-2">Scrap Item</th>
-                      <th className="pl-2 py-2 text-right">Scale 3 Final</th>
+                      <th className={`px-2 py-2 text-right ${printFieldClass('item_weights_supplier_weight')}`}>Supplier Wt</th>
+                      <th className={`px-2 py-2 text-right ${printFieldClass('item_weights_scale2_weight')}`}>Scale 2 Wt</th>
+                      <th className="px-2 py-2 text-right">Scale 3 Final</th>
+                      <th className={`pl-2 py-2 text-right ${printFieldClass('item_weights_deductions')}`}>Dust / Bags / Ret / Short</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {items.map((item) => {
+                    {items.map((item, idx) => {
                       const parts = item.parts_data || [];
+                      const supWt = Number(item.supplier_weight || 0);
+                      const s2Wt = Number(item.scale2_weight ?? item.supplier_weight ?? 0);
+                      const dustWt = Number(item.dust_weight || 0);
+                      const bagWt = Number(item.bag_weight || 0);
+                      const retWt = Number(item.return_weight || 0);
+                      const shortWt = Number(item.short_weight || 0);
                       return (
                         <Fragment key={item.id}>
                           <tr>
-                            <td className="py-2 pr-2 font-semibold text-slate-800">{item.scrap_items?.name ?? 'Unknown item'}</td>
-                            <td className="pl-2 py-2 text-right font-bold">
+                            <td className="py-2 pr-2 font-semibold text-slate-800">
+                              <span className="text-slate-400 mr-1">#{idx + 1}</span>
+                              {item.scrap_items?.name ?? 'Unknown item'}
+                            </td>
+                            <td className={`px-2 py-2 text-right text-slate-600 ${printFieldClass('item_weights_supplier_weight')}`}>
+                              {supWt > 0 ? formatWeight(supWt) : '-'}
+                            </td>
+                            <td className={`px-2 py-2 text-right text-slate-700 font-medium ${printFieldClass('item_weights_scale2_weight')}`}>
+                              {s2Wt > 0 ? formatWeight(s2Wt) : '-'}
+                            </td>
+                            <td className="px-2 py-2 text-right font-bold">
                               {Number(item.final_weight) > 0 ? formatWeight(Number(item.final_weight)) : '-'}
+                            </td>
+                            <td className={`pl-2 py-2 text-right text-slate-600 ${printFieldClass('item_weights_deductions')}`}>
+                              {`${dustWt.toFixed(1)} / ${bagWt.toFixed(1)} / ${retWt.toFixed(1)} / ${shortWt.toFixed(1)}`}
                             </td>
                           </tr>
                           {parts.length > 0 && (
-                            <tr>
-                              <td colSpan={2} className="pb-3 pl-3 pr-1">
+                            <tr className={printFieldClass('item_weights_parts')}>
+                              <td data-print-full-colspan="true" colSpan={5} className="pb-3 pl-3 pr-1">
                                 <p className="mb-1 font-semibold text-slate-600">Multi-part weighing</p>
                                 <table className="w-full text-[11px] text-slate-600">
                                   <thead>
@@ -1969,7 +2777,16 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                   <tfoot>
                     <tr className="border-t border-slate-200 font-bold text-slate-700">
                       <td className="py-2 pr-2">Total</td>
-                      <td className="pl-2 py-2 text-right">{formatWeight(totalItemFinalWeight)}</td>
+                      <td className={`px-2 py-2 text-right ${printFieldClass('item_weights_supplier_weight')}`}>
+                        {totalSupplierStatedWeight > 0 ? formatWeight(totalSupplierStatedWeight) : '-'}
+                      </td>
+                      <td className={`px-2 py-2 text-right ${printFieldClass('item_weights_scale2_weight')}`}>
+                        {totalItemScale2Weight > 0 ? formatWeight(totalItemScale2Weight) : '-'}
+                      </td>
+                      <td className="px-2 py-2 text-right">{formatWeight(totalItemFinalWeight)}</td>
+                      <td className={`pl-2 py-2 text-right ${printFieldClass('item_weights_deductions')}`}>
+                        {`${Number(tx.total_dust || 0).toFixed(1)} / ${totalItemBagWeight.toFixed(1)} / ${Number(tx.total_return || 0).toFixed(1)} / ${Number(tx.total_short || 0).toFixed(1)}`}
+                      </td>
                     </tr>
                   </tfoot>
                 </table>
@@ -1977,13 +2794,31 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
             )}
           </div>
         </Card>
+        </div>
+
+        <div data-print-area="payable" className={printAreaClass('payable')}>
+          <Card title={printTitles.payable}>
+            <div className="space-y-3">
+              <div className={`flex justify-between text-sm ${printFieldClass('payable_hire_cost')}`}>
+                <span className="font-medium text-slate-600">Transport Hire Cost:</span>
+                <span className="font-bold text-amber-700">{tx.hire_cost ? formatCurrency(Number(tx.hire_cost)) : formatCurrency(0)}</span>
+              </div>
+              <div className={`flex justify-between text-sm border-t border-slate-100 pt-3 ${printFieldClass('payable_total')}`}>
+                <span className="font-bold text-slate-800">Load payable total:</span>
+                <span className="font-black text-emerald-700 text-base">
+                  {formatCurrency(printPayableOverride.trim() ? Number(printPayableOverride) : Number(tx.total_amount))}
+                </span>
+              </div>
+            </div>
+          </Card>
+        </div>
       </div>
 
       {/* Scale 3 final item cost breakdown */}
       <div data-print-area="costs" className={printAreaClass('costs')}>
         <Card
-          title="Load Item Price Summary"
-          subtitle="Zero-weight dust and return lines are omitted. Item details remain visible on screen but are not included in the printout."
+          title={printTitles.costs}
+          subtitle="Positive-weight returns are listed separately by scrap item."
         >
         {printPriceSummary.rows.length > 0 && (
           <div className="overflow-x-auto">
@@ -1991,25 +2826,36 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-left text-xs font-semibold text-slate-600">
                   <th className="px-3 py-2.5">Item</th>
-                  <th className="px-3 py-2.5 text-right">Quantity</th>
-                  <th className="px-3 py-2.5 text-right">Price</th>
-                  <th className="px-3 py-2.5 text-right">Total</th>
+                  <th className={`px-3 py-2.5 text-right ${printFieldClass('costs_quantity')}`}>Quantity</th>
+                  <th className={`px-3 py-2.5 text-right ${printFieldClass('costs_price')}`}>Price</th>
+                  <th className={`px-3 py-2.5 text-right ${printFieldClass('costs_total')}`}>Total</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {printPriceSummary.rows.map((row, index) => (
-                  <tr key={`${row.label}-${index}`}>
-                    <td className="px-3 py-2.5 font-semibold text-slate-800">{row.label}</td>
-                    <td className="px-3 py-2.5 text-right">{formatWeight(row.quantity)}</td>
-                    <td className="px-3 py-2.5 text-right">{row.pricePerKg == null ? '-' : formatCurrency(row.pricePerKg)}</td>
-                    <td className="px-3 py-2.5 text-right">{row.total == null ? '-' : formatCurrency(row.total)}</td>
-                  </tr>
-                ))}
+                {printPriceSummary.rows.map((row, index) => {
+                  const rowFieldClass = row.kind === 'dust'
+                    ? printFieldClass('costs_dust')
+                    : row.kind === 'return'
+                      ? printFieldClass('costs_returns')
+                      : row.kind === 'short'
+                        ? printFieldClass('costs_short')
+                        : '';
+                  return (
+                    <tr key={`${row.label}-${index}`} className={rowFieldClass}>
+                      <td className="px-3 py-2.5 font-semibold text-slate-800">{row.label}</td>
+                      <td className={`px-3 py-2.5 text-right ${printFieldClass('costs_quantity')}`}>{formatWeight(row.quantity)}</td>
+                      <td className={`px-3 py-2.5 text-right ${printFieldClass('costs_price')}`}>{row.pricePerKg == null ? '-' : formatCurrency(row.pricePerKg)}</td>
+                      <td className={`px-3 py-2.5 text-right ${printFieldClass('costs_total')}`}>{row.total == null ? '-' : formatCurrency(row.total)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
-              <tfoot>
+              <tfoot className={printFieldClass('costs_grand_total')}>
                 <tr className="border-t-2 border-slate-300 bg-slate-50 font-bold">
-                  <td className="px-3 py-3" colSpan={3}>Total</td>
-                  <td className="px-3 py-3 text-right">{formatCurrency(printPriceSummary.totalAmount)}</td>
+                  <td data-print-total-label="true" className="px-3 py-3" colSpan={3}>Total</td>
+                  <td data-print-total-value="true" className="px-3 py-3 text-right">{formatCurrency(
+                    printSummaryOverride.trim() ? Number(printSummaryOverride) : printPriceSummary.totalAmount,
+                  )}</td>
                 </tr>
               </tfoot>
             </table>
@@ -2119,7 +2965,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       {/* COMPLETE LOAD TRACEABILITY IN OTHER SECTIONS */}
       <div data-print-area="traceability" className={`${printAreaClass('traceability')} grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4`}>
         {/* Supplier / Who Sent */}
-        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+        <div className={`p-4 bg-white border border-slate-200 rounded-xl space-y-2 ${printFieldClass('traceability_supplier')}`}>
           <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
             <ClipboardList size={16} className="text-blue-600" />
             <span>Supplier Who Sent</span>
@@ -2130,7 +2976,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         </div>
 
         {/* Stock Overview Connection */}
-        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+        <div className={`p-4 bg-white border border-slate-200 rounded-xl space-y-2 ${printFieldClass('traceability_stock')}`}>
           <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
             <Boxes size={16} className="text-purple-600" />
             <span>Stock Inventory</span>
@@ -2148,7 +2994,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         </div>
 
         {/* Supplier Target Connection */}
-        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+        <div className={`p-4 bg-white border border-slate-200 rounded-xl space-y-2 ${printFieldClass('traceability_target')}`}>
           <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
             <Target size={16} className="text-emerald-600" />
             <span>Supplier Target Period</span>
@@ -2160,7 +3006,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
         </div>
 
         {/* Casting & Production Connection */}
-        <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-2">
+        <div className={`p-4 bg-white border border-slate-200 rounded-xl space-y-2 ${printFieldClass('traceability_production')}`}>
           <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
             <Factory size={16} className="text-amber-600" />
             <span>Casting Production</span>

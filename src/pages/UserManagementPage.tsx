@@ -15,6 +15,7 @@ import { api } from '@/lib/api';
 const ALL_PERMISSIONS = [
   { key: 'dashboard', label: 'Dashboard', actions: ['view'] as PermissionAction[] },
   { key: 'transactions', label: 'Collection Loads', actions: [...PERMISSION_ACTIONS] },
+  { key: 'returns', label: 'Return Management', actions: [...PERMISSION_ACTIONS] },
   { key: 'payments', label: 'Payments & Ledger', actions: [...PERMISSION_ACTIONS] },
   { key: 'suppliers', label: 'Suppliers', actions: [...PERMISSION_ACTIONS] },
   { key: 'scrap-items', label: 'Scrap Items', actions: [...PERMISSION_ACTIONS] },

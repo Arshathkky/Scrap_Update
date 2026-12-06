@@ -16,7 +16,8 @@ import { Modal } from '@/components/ui/Modal';
 import { Field, Input, Select, Textarea } from '@/components/ui/Form';
 import { Badge, EmptyState, Spinner, ConfirmDialog } from '@/components/ui/Common';
 import { PieChart, PieChartSlice } from '@/components/ui/PieChart';
-import { formatWeight, formatDateTime } from '@/lib/utils';
+import { formatWeight, formatDateTime, formatCurrency } from '@/lib/utils';
+import { buildLoadCostAllocator } from '@/lib/castingCost';
 import { BilletCostingSheet } from '@/components/production/BilletCostingSheet';
 import { ScrapMixMatrix } from '@/components/production/ScrapMixMatrix';
 import { hasPermission } from '@/lib/permissions';
@@ -76,6 +77,9 @@ export function ProductionPage() {
   const [loadBatchForm, setLoadBatchForm] = useState({
     batchesToLoad: '1',
     furnace_number: 'Furnace #1',
+    billet_output_kg: '',
+    batch_status: 'completed' as 'completed' | 'partial' | 'stopped_maintenance',
+    planned_month: new Date().toISOString().slice(0, 7),
     notes: '',
   });
 
@@ -206,6 +210,11 @@ export function ProductionPage() {
   }, [transactions, scrapItems]);
 
   // Current active recipe
+  const allocateCost = useMemo(
+    () => buildLoadCostAllocator(transactions, records, scrapItems),
+    [transactions, records, scrapItems],
+  );
+
   const currentRecipe = useMemo(() => {
     return recipes.find((r) => r.id === selectedRecipeId) || recipes[0] || null;
   }, [recipes, selectedRecipeId]);
@@ -311,6 +320,9 @@ export function ProductionPage() {
     setLoadBatchForm({
       batchesToLoad: '1',
       furnace_number: 'Furnace #1',
+      billet_output_kg: '',
+      batch_status: 'completed',
+      planned_month: new Date().toISOString().slice(0, 7),
       notes: '',
     });
     setLoadBatchModalOpen(true);
@@ -340,24 +352,32 @@ export function ProductionPage() {
 
     const itemsConsumed = recipeStockCalculations.ingredientDetails.map((ing) => {
       const qty = ing.neededPerBatch * count;
+      const alloc = allocateCost(ing.scrap_item_id, qty);
       return {
         scrap_item_id: ing.scrap_item_id,
         scrap_item_name: ing.name,
         quantity_kg: qty,
         percentage: ing.percentage,
+        cost_per_kg: alloc.avgCostPerKg,
+        total_cost: alloc.totalCost,
+        load_sources: alloc.summaryText,
       };
     });
 
     const totalBatchWeight = Number(currentRecipe.batch_size_kg) * count;
+    const billetOutputKg = parseFloat(loadBatchForm.billet_output_kg) || 0;
 
     // 1. Create outward stock movements and production usage records
     for (const item of itemsConsumed) {
+      const costNote = item.load_sources
+        ? `Cost/kg (incl. freight): ${formatCurrency(item.cost_per_kg)} | Total: ${formatCurrency(item.total_cost)} | Loads: ${item.load_sources}`
+        : '';
       // Production usage record
       await supabase.from('production_usage').insert({
         scrap_item_id: item.scrap_item_id,
         quantity: item.quantity_kg,
         reference: `Batch Loading: ${batchNum} (${currentRecipe.name})`,
-        notes: `${loadBatchForm.furnace_number} - ${loadBatchForm.notes || 'Batch casting loaded'}`,
+        notes: [loadBatchForm.furnace_number, loadBatchForm.notes || 'Batch casting loaded', costNote].filter(Boolean).join(' • '),
         created_by: user?.id,
       });
 
@@ -379,8 +399,10 @@ export function ProductionPage() {
       batch_size_kg: Number(currentRecipe.batch_size_kg),
       batches_count: count,
       total_weight_kg: totalBatchWeight,
+      billet_output_kg: billetOutputKg,
+      planned_month: loadBatchForm.planned_month,
       items_consumed: itemsConsumed,
-      status: 'completed',
+      status: loadBatchForm.batch_status,
       notes: `${loadBatchForm.furnace_number} • ${loadBatchForm.notes || ''}`,
       created_by: user?.id || null,
       created_at: new Date().toISOString(),
@@ -393,6 +415,8 @@ export function ProductionPage() {
       batch_size_kg: newRun.batch_size_kg,
       batches_count: newRun.batches_count,
       total_weight_kg: newRun.total_weight_kg,
+      billet_output_kg: newRun.billet_output_kg,
+      planned_month: newRun.planned_month,
       items_consumed: newRun.items_consumed,
       status: newRun.status,
       notes: newRun.notes,
@@ -410,6 +434,24 @@ export function ProductionPage() {
     setSaving(false);
     setLoadBatchModalOpen(false);
     loadData();
+  }
+
+  async function handleUpdateBatchStatus(runId: string, nextStatus: 'completed' | 'stopped_maintenance' | 'moved_to_extrusion') {
+    if (!canEdit && !canCreate) return;
+    const movedAt = nextStatus === 'moved_to_extrusion' ? new Date().toISOString() : undefined;
+    const updatedRuns = batchRuns.map((r) =>
+      r.id === runId ? { ...r, status: nextStatus, ...(movedAt ? { moved_to_extrusion_at: movedAt } : {}) } : r,
+    );
+    setBatchRuns(updatedRuns);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_BATCH_RUNS_KEY, JSON.stringify(updatedRuns));
+    } catch {
+      // ignore
+    }
+    await supabase.from('casting_batch_runs').update({
+      status: nextStatus,
+      ...(movedAt ? { moved_to_extrusion_at: movedAt } : {}),
+    }).eq('id', runId);
   }
 
   // Open Recipe Editor Modal
@@ -524,11 +566,17 @@ export function ProductionPage() {
     }
 
     setSaving(true);
+    const alloc = allocateCost(adhocForm.scrap_item_id, qty);
+    const costNote = alloc.summaryText
+      ? `Cost/kg (incl. freight): ${formatCurrency(alloc.avgCostPerKg)} | Total: ${formatCurrency(alloc.totalCost)} | Loads: ${alloc.summaryText}`
+      : '';
+    const mergedNotes = [adhocForm.notes.trim(), costNote].filter(Boolean).join(' • ') || null;
+
     await supabase.from('production_usage').insert({
       scrap_item_id: adhocForm.scrap_item_id,
       quantity: qty,
       reference: adhocForm.reference || 'Manual scrap issue',
-      notes: adhocForm.notes || null,
+      notes: mergedNotes,
       created_by: user?.id,
     });
 
@@ -663,7 +711,7 @@ export function ProductionPage() {
 
       {/* TAB 1: EXECUTIVE CASTING BILLET COSTING SHEET (IMAGE 1) */}
       {activeTab === 'costing_sheet' && (
-        <BilletCostingSheet stockSummary={stockSummary} cableAverageCost={cableAverageCost} />
+        <BilletCostingSheet stockSummary={stockSummary} cableAverageCost={cableAverageCost} batchRuns={batchRuns} />
       )}
 
       {/* TAB 2: BILLET SCRAP MIX & STOCK AVAILABILITY MATRIX (IMAGE 2) */}
@@ -870,21 +918,29 @@ export function ProductionPage() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 text-left bg-slate-50 text-slate-600 text-xs font-semibold">
-                      <th className="px-3 py-2.5">Date & Time</th>
+                      <th className="px-3 py-2.5">Date &amp; Time</th>
                       <th className="px-3 py-2.5">Batch Run #</th>
                       <th className="px-3 py-2.5 text-right">Batches</th>
-                      <th className="px-3 py-2.5 text-right">Total Melt Weight</th>
+                      <th className="px-3 py-2.5 text-right">Melt Weight</th>
+                      <th className="px-3 py-2.5 text-right">Billet Output</th>
                       <th className="px-3 py-2.5">Composition Deducted</th>
-                      <th className="px-3 py-2.5">Furnace / Notes</th>
+                      <th className="px-3 py-2.5">Status</th>
+                      <th className="px-3 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {batchRuns.map((run) => (
                       <tr key={run.id} className="hover:bg-slate-50/50">
                         <td className="px-3 py-2.5 text-slate-600 text-xs">{formatDateTime(run.created_at)}</td>
-                        <td className="px-3 py-2.5 font-bold text-slate-900">{run.batch_number}</td>
+                        <td className="px-3 py-2.5 font-bold text-slate-900">
+                          {run.batch_number}
+                          {run.planned_month && <span className="block text-[10px] font-normal text-slate-400">{run.planned_month}</span>}
+                        </td>
                         <td className="px-3 py-2.5 text-right font-semibold text-blue-700">{run.batches_count} batch</td>
                         <td className="px-3 py-2.5 text-right font-black text-slate-900">{formatWeight(run.total_weight_kg)}</td>
+                        <td className="px-3 py-2.5 text-right font-bold text-emerald-700">
+                          {Number(run.billet_output_kg || 0) > 0 ? formatWeight(Number(run.billet_output_kg)) : '-'}
+                        </td>
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1.5">
                             {run.items_consumed.map((it, idx) => (
@@ -894,7 +950,49 @@ export function ProductionPage() {
                             ))}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 text-slate-600 text-xs">{run.notes || '-'}</td>
+                        <td className="px-3 py-2.5 text-xs">
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${
+                            run.status === 'moved_to_extrusion'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : run.status === 'stopped_maintenance'
+                                ? 'bg-red-100 text-red-700'
+                                : run.status === 'partial'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            {run.status === 'moved_to_extrusion'
+                              ? 'Moved to Extrusion'
+                              : run.status === 'stopped_maintenance'
+                                ? 'Maintenance Stop'
+                                : run.status === 'partial'
+                                  ? 'Partial'
+                                  : 'Completed'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          <div className="flex justify-end gap-1">
+                            {run.status !== 'moved_to_extrusion' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => handleUpdateBatchStatus(run.id, 'moved_to_extrusion')}
+                                className="h-7 text-[11px] px-2"
+                              >
+                                Move to Extrusion
+                              </Button>
+                            )}
+                            {run.status !== 'stopped_maintenance' && run.status !== 'moved_to_extrusion' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => handleUpdateBatchStatus(run.id, 'stopped_maintenance')}
+                                className="h-7 text-[11px] px-2 text-red-600 border-red-200"
+                              >
+                                Maintenance Stop
+                              </Button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1097,17 +1195,56 @@ export function ProductionPage() {
             </Field>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Field label="Unloaded Billet Output (kg)">
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                value={loadBatchForm.billet_output_kg}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, billet_output_kg: e.target.value })}
+                placeholder="e.g. 7500"
+              />
+            </Field>
+            <Field label="Batch Run Status">
+              <Select
+                value={loadBatchForm.batch_status}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, batch_status: e.target.value as 'completed' | 'partial' | 'stopped_maintenance' })}
+              >
+                <option value="completed">Completed</option>
+                <option value="partial">Partial (Target not reached)</option>
+                <option value="stopped_maintenance">Stopped for Maintenance</option>
+              </Select>
+            </Field>
+            <Field label="Production Month">
+              <Input
+                type="month"
+                value={loadBatchForm.planned_month}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, planned_month: e.target.value })}
+              />
+            </Field>
+          </div>
+
           {/* Live Preview of Deductions */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-            <p className="text-xs font-semibold text-slate-700">Stock Deductions Preview for this Load:</p>
-            <div className="space-y-1.5 text-xs">
+            <p className="text-xs font-semibold text-slate-700">Stock Deductions &amp; Load Cost Preview (Cost/kg incl. freight):</p>
+            <div className="space-y-2 text-xs">
               {recipeStockCalculations?.ingredientDetails.map((ing) => {
                 const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
                 const toDeduct = ing.neededPerBatch * count;
+                const alloc = allocateCost(ing.scrap_item_id, toDeduct);
                 return (
-                  <div key={ing.scrap_item_id} className="flex justify-between items-center text-slate-700">
-                    <span>{ing.name} ({formatWeight(ing.neededPerBatch)} per batch):</span>
-                    <span className="font-bold text-red-600">-{formatWeight(toDeduct)}</span>
+                  <div key={ing.scrap_item_id} className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
+                    <div className="flex justify-between items-center text-slate-700">
+                      <span>{ing.name} ({formatWeight(ing.neededPerBatch)} per batch):</span>
+                      <span className="font-bold text-red-600">-{formatWeight(toDeduct)}</span>
+                    </div>
+                    {toDeduct > 0 && (
+                      <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-500">
+                        <span>Avg Cost/kg: <strong className="text-slate-800">{formatCurrency(alloc.avgCostPerKg)}/kg</strong> • Total: <strong className="text-emerald-700">{formatCurrency(alloc.totalCost)}</strong></span>
+                        <span className="text-slate-600">{alloc.summaryText}</span>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1311,6 +1448,25 @@ export function ProductionPage() {
               placeholder="0.000"
             />
           </Field>
+
+          {adhocForm.scrap_item_id && (parseFloat(adhocForm.quantity) || 0) > 0 && (() => {
+            const alloc = allocateCost(adhocForm.scrap_item_id, parseFloat(adhocForm.quantity) || 0);
+            return (
+              <div className="p-3 rounded-lg border border-blue-200 bg-blue-50/70 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-blue-900 font-semibold">Cost/kg (incl. freight):</span>
+                  <span className="font-bold text-blue-950">{formatCurrency(alloc.avgCostPerKg)}/kg</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-blue-900 font-semibold">Total Material Cost:</span>
+                  <span className="font-bold text-emerald-700">{formatCurrency(alloc.totalCost)}</span>
+                </div>
+                <p className="text-[11px] text-blue-800 pt-1 border-t border-blue-200">
+                  <strong>Loads Used:</strong> {alloc.summaryText}
+                </p>
+              </div>
+            );
+          })()}
 
           <Field label="Reference / Work Order">
             <Input

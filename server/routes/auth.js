@@ -10,8 +10,8 @@ import { getJwtSecret, isBcryptHash } from '../config/security.js';
 const router = express.Router();
 
 const ROLE_PERMISSIONS = {
-  management: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
-  scrap_controller: ['dashboard', 'transactions', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock'],
+  management: ['dashboard', 'transactions', 'returns', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock', 'production', 'targets', 'users'],
+  scrap_controller: ['dashboard', 'transactions', 'returns', 'payments', 'suppliers', 'scrap-items', 'vehicles', 'stock'],
   production: ['dashboard', 'stock', 'production'],
 };
 

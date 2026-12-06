@@ -15,6 +15,8 @@ export type TransactionStatus =
 
 export type VehicleSource = 'owned' | 'hired' | 'supplier' | 'none';
 
+export type ReturnStatus = 'pending' | 'loaded' | 'returned';
+
 export type StockMovementType = 'inward' | 'outward';
 
 export interface Profile {
@@ -96,6 +98,9 @@ export interface Transaction {
   total_amount: number;
   status: TransactionStatus;
   notes: string | null;
+  return_status?: ReturnStatus;
+  return_loaded_at?: string | null;
+  return_notes?: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
@@ -191,6 +196,7 @@ export interface PrintTemplate {
   name: string;
   areas_order: string[];
   selected_areas: string[];
+  selected_fields?: Record<string, boolean> | null;
   created_by: string;
   created_at: string;
 }
@@ -267,7 +273,13 @@ export interface CastingBatchRun {
     scrap_item_name: string;
     quantity_kg: number;
     percentage: number;
+    cost_per_kg?: number;
+    total_cost?: number;
+    load_sources?: string;
   }>;
+  billet_output_kg?: number;
+  planned_month?: string;
+  moved_to_extrusion_at?: string | null;
   status: string;
   notes: string | null;
   created_by: string | null;

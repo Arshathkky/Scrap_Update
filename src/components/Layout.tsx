@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog } from 'lucide-react';
+import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog, RotateCcw } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { ROLE_LABELS } from '@/lib/utils';
 import { UserRole } from '@/lib/types';
@@ -8,6 +8,7 @@ import { hasPermission } from '@/lib/permissions';
 export type PageKey =
   | 'dashboard'
   | 'transactions'
+  | 'returns'
   | 'payments'
   | 'suppliers'
   | 'scrap-items'
@@ -27,6 +28,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['management', 'scrap_controller', 'production'] },
   { key: 'transactions', label: 'Collection Loads', icon: ClipboardList, roles: ['management', 'scrap_controller'] },
+  { key: 'returns', label: 'Return Management', icon: RotateCcw, roles: ['management', 'scrap_controller'] },
   { key: 'payments', label: 'Payments & Ledger', icon: CreditCard, roles: ['management', 'scrap_controller'] },
   { key: 'suppliers', label: 'Suppliers', icon: Users, roles: ['management', 'scrap_controller'] },
   { key: 'scrap-items', label: 'Scrap Items', icon: Package, roles: ['management', 'scrap_controller'] },

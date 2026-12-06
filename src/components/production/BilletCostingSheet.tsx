@@ -11,6 +11,7 @@ import {
   BilletCostingConversion,
   BilletCostingRecovery,
   StockSummary,
+  CastingBatchRun,
 } from '@/lib/types';
 
 // Default values strictly matching Image 1 (Casting Billet Costing Sheet)
@@ -105,9 +106,11 @@ function isMatchingStockMaterial(materialName: string, stockName: string) {
 export function BilletCostingSheet({
   stockSummary,
   cableAverageCost,
+  batchRuns = [],
 }: {
   stockSummary: StockSummary[];
   cableAverageCost: number | null;
+  batchRuns?: CastingBatchRun[];
 }) {
   const [materials, setMaterials] = useState<BilletCostingMaterial[]>(() => {
     try {
@@ -334,6 +337,37 @@ export function BilletCostingSheet({
     setIsEditing(false);
   }
 
+  function handleSyncFromBatchRuns() {
+    if (!batchRuns || batchRuns.length === 0) return;
+    const totalBilletOutput = batchRuns.reduce((sum, run) => sum + (Number(run.billet_output_kg) || 0), 0);
+
+    setMaterials((current) =>
+      current.map((mat) => {
+        let matchedQty = 0;
+        let matchedCost = 0;
+        batchRuns.forEach((run) => {
+          (run.items_consumed || []).forEach((it) => {
+            if (isMatchingStockMaterial(mat.name, it.scrap_item_name)) {
+              const q = Number(it.quantity_kg) || 0;
+              matchedQty += q;
+              matchedCost += Number(it.total_cost) || q * (Number(it.cost_per_kg) || mat.price_per_kg);
+            }
+          });
+        });
+        if (matchedQty <= 0) return { ...mat, cable_weight_kg: 0 };
+        return {
+          ...mat,
+          cable_weight_kg: matchedQty,
+          price_per_kg: matchedCost > 0 ? matchedCost / matchedQty : mat.price_per_kg,
+        };
+      }),
+    );
+
+    if (totalBilletOutput > 0) {
+      setOutputs((current) => ({ ...current, cable: totalBilletOutput }));
+    }
+  }
+
   // Helper formatter
   const numFmt = (val: number, decimals: number = 2) => {
     if (!val || val === 0) return '-';
@@ -387,6 +421,15 @@ export function BilletCostingSheet({
             </Button>
           )}
 
+          {batchRuns.length > 0 && (
+            <Button
+              size="sm"
+              onClick={handleSyncFromBatchRuns}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs"
+            >
+              <Layers size={14} className="mr-1" /> Sync from Unloaded Batches ({batchRuns.length})
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"

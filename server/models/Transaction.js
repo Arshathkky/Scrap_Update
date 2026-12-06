@@ -202,6 +202,19 @@ const transactionSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    return_status: {
+      type: String,
+      enum: ['pending', 'loaded', 'returned'],
+      default: 'pending',
+    },
+    return_loaded_at: {
+      type: Date,
+      default: null,
+    },
+    return_notes: {
+      type: String,
+      default: null,
+    },
     created_by: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
