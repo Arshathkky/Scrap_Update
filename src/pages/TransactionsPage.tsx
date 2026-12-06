@@ -853,6 +853,9 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
   const [editedName, setEditedName] = useState('');
   const [isEditingLoadDate, setIsEditingLoadDate] = useState(false);
   const [editedLoadDate, setEditedLoadDate] = useState('');
+  const [suppliersList, setSuppliersList] = useState<Supplier[]>([]);
+  const [isEditingSupplier, setIsEditingSupplier] = useState(false);
+  const [editedSupplierId, setEditedSupplierId] = useState('');
 
   // Modals & Forms
   const [weighingOpen, setWeighingOpen] = useState(false);
@@ -919,11 +922,12 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
 
   async function load() {
     setLoading(true);
-    const [txRes, itemsRes, siRes, priceRes] = await Promise.all([
+    const [txRes, itemsRes, siRes, priceRes, supRes] = await Promise.all([
       supabase.from('transactions').select('*, suppliers(*), vehicles(*)').eq('id', transactionId).maybeSingle(),
       supabase.from('transaction_items').select('*, scrap_items(*)').eq('transaction_id', transactionId).order('created_at'),
       supabase.from('scrap_items').select('*').eq('is_active', true).order('name'),
       supabase.from('supplier_item_prices').select('*'),
+      supabase.from('suppliers').select('*').order('name'),
     ]);
     const rawData = (txRes.data ?? null) as TransactionRow | null;
     const data = rawData && (rawData.status === 'finalizing' || rawData.status === 'completed')
@@ -934,10 +938,12 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
     if (data) {
       setEditedName(data.transaction_number);
       setEditedLoadDate(data.request_date?.slice(0, 10) || '');
+      setEditedSupplierId(data.suppliers?.id || data.supplier_id || '');
     }
     setItems((itemsRes.data ?? []) as TransactionItemWithItem[]);
     setScrapItems((siRes.data ?? []) as ScrapItem[]);
     setSupplierItemPrices((priceRes.data ?? []) as SupplierItemPrice[]);
+    setSuppliersList((supRes.data ?? []) as Supplier[]);
     setLoading(false);
   }
 
@@ -1462,6 +1468,26 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
       return;
     }
     setIsEditingLoadDate(false);
+    setSaving(false);
+    await load();
+  }
+
+  async function handleSaveSupplier() {
+    if (!canEdit || !tx || !editedSupplierId) {
+      setStageError('Choose a valid supplier.');
+      return;
+    }
+    setSaving(true);
+    setStageError(null);
+    const { error } = await supabase.from('transactions')
+      .update({ supplier_id: editedSupplierId })
+      .eq('id', transactionId);
+    if (error) {
+      setStageError(error.message || 'Could not update the supplier.');
+      setSaving(false);
+      return;
+    }
+    setIsEditingSupplier(false);
     setSaving(false);
     await load();
   }
@@ -2472,9 +2498,63 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
                 {VEHICLE_SOURCE_LABELS[tx.vehicle_source]}
               </span>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className={printFieldClass('header_supplier')}>
-                Sent by <strong className="text-slate-800">{tx.suppliers?.name}</strong>
+            <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className={`inline-flex items-center gap-1 ${printFieldClass('header_supplier')}`}>
+                Sent by{' '}
+                {isEditingSupplier ? (
+                  <span className="no-print inline-flex items-center gap-1">
+                    <Select
+                      value={editedSupplierId}
+                      onChange={(e) => setEditedSupplierId(e.target.value)}
+                      className="h-7 py-0.5 text-xs w-52"
+                      aria-label="Select supplier"
+                    >
+                      {suppliersList.map((s) => (
+                        <option key={s.id} value={s.id}>{s.name}</option>
+                      ))}
+                    </Select>
+                    <button
+                      type="button"
+                      onClick={handleSaveSupplier}
+                      disabled={saving || !editedSupplierId}
+                      className="rounded-md bg-emerald-600 p-1 text-white hover:bg-emerald-700 disabled:opacity-50"
+                      title="Save supplier"
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsEditingSupplier(false);
+                        setEditedSupplierId(tx.suppliers?.id || tx.supplier_id || '');
+                        setStageError(null);
+                      }}
+                      disabled={saving}
+                      className="rounded-md bg-slate-100 p-1 text-slate-600 hover:bg-slate-200 disabled:opacity-50"
+                      title="Cancel supplier edit"
+                    >
+                      <X size={13} />
+                    </button>
+                  </span>
+                ) : (
+                  <>
+                    <strong className="text-slate-800">{tx.suppliers?.name}</strong>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditedSupplierId(tx.suppliers?.id || tx.supplier_id || '');
+                          setIsEditingSupplier(true);
+                          setStageError(null);
+                        }}
+                        className="no-print rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        title="Change supplier"
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    )}
+                  </>
+                )}
               </span>
               <span className={printFieldClass('header_received_date')}>
                 • Received {formatDate(tx.request_date)}
@@ -2482,7 +2562,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
               <span className={printFieldClass('header_vehicle')}>
                 • Vehicle {tx.vehicles?.vehicle_number || 'not assigned'}
               </span>
-            </p>
+            </div>
             <div className="no-print mt-2 flex flex-wrap items-center gap-2 text-xs">
               <span className="font-medium text-slate-600">Load date (used for target progress):</span>
               {isEditingLoadDate ? (
