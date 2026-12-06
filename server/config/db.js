@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 // Load .env from server directory explicitly
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/scrap_management';
+const MONGODB_URI = process.env.MONGODB_URI;
 
 let isConnected = false;
 
