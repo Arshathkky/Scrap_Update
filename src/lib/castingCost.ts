@@ -79,13 +79,23 @@ export function buildLoadCostAllocator(
     }
   });
 
-  return function allocate(scrapItemId: string, neededKg: number): ScrapItemCostAllocation {
+  const allocator = function allocate(
+    scrapItemId: string,
+    neededKg: number,
+    preferredTransactionId?: string,
+  ): ScrapItemCostAllocation {
     const qty = Math.max(0, Number(neededKg) || 0);
     if (qty <= 0) {
       return { avgCostPerKg: 0, totalCost: 0, sources: [], summaryText: '' };
     }
 
-    const lots = lotsByItem[scrapItemId] || [];
+    const baseLots = lotsByItem[scrapItemId] || [];
+    const lots = preferredTransactionId
+      ? [
+          ...baseLots.filter((l) => l.transaction_id === preferredTransactionId),
+          ...baseLots.filter((l) => l.transaction_id !== preferredTransactionId),
+        ]
+      : baseLots;
     let remaining = qty;
     const sources: LoadLotAllocation[] = [];
 
@@ -124,4 +134,9 @@ export function buildLoadCostAllocator(
 
     return { avgCostPerKg, totalCost, sources, summaryText };
   };
+
+  allocator.getAvailableLots = (scrapItemId: string) =>
+    (lotsByItem[scrapItemId] || []).filter((l) => l.remaining_kg > 0);
+
+  return allocator;
 }

@@ -1,4 +1,5 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import { isDbConnected } from '../config/db.js';
 import { fallbackStore } from '../config/fallbackStore.js';
 import { User } from '../models/User.js';
@@ -517,6 +518,19 @@ router.put('/:table/:id', optionalAuth, async (req, res) => {
     if (isDbConnected()) {
       const Model = getModel(table);
       if (!Model) return res.status(404).json({ error: `Table '${table}' not found` });
+
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        const cleanPayload = { ...updates };
+        delete cleanPayload.id;
+        delete cleanPayload._id;
+        if (req.user && !cleanPayload.created_by) {
+          cleanPayload.created_by = req.user.id || req.user._id;
+        }
+        const created = new Model(cleanPayload);
+        await created.save();
+        const obj = created.toJSON ? created.toJSON() : created;
+        return res.status(201).json(obj);
+      }
 
       const updated = table === 'print_templates'
         ? await Model.findOneAndUpdate(

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Boxes, ArrowDownCircle, ArrowUpCircle, Package, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Boxes, ArrowDownCircle, ArrowUpCircle, Package, Plus, Sparkles, Trash2, FileSpreadsheet } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { StockSummary, StockMovementWithRelations, ScrapItem, TransactionWithRelations } from '@/lib/types';
 import { useAuth } from '@/context/AuthContext';
@@ -27,6 +27,7 @@ export function StockPage({ onOpenLoad }: StockPageProps = {}) {
   const [loadDetailsError, setLoadDetailsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedItem, setSelectedItem] = useState<string | null>(null);
+  const [reportDate, setReportDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
 
   // Internal scrap modal state
   const [internalModalOpen, setInternalModalOpen] = useState(false);
@@ -94,11 +95,83 @@ export function StockPage({ onOpenLoad }: StockPageProps = {}) {
   const filteredMovements = selectedItem
     ? movements.filter((m) => m.scrap_item_id === selectedItem)
     : movements;
-  const selectedLoadItems = selectedItem
+    const selectedLoadItems = selectedItem
     ? completedLoads.flatMap((transaction) => (transaction.transaction_items ?? [])
       .filter((item) => item.scrap_item_id === selectedItem)
       .map((item) => ({ transaction, item })))
     : [];
+
+  const dailyReport = useMemo(() => {
+    const dayMovements = movements.filter((m) => (m.created_at || '').slice(0, 10) === reportDate);
+    let incomeToday = 0;
+    let bufferToday = 0;
+    let outToday = 0;
+    const bufferItems: Array<{ name: string; reference: string; quantity: number }> = [];
+
+    const byItem: Record<string, { income: number; buffer: number; outward: number }> = {};
+    dayMovements.forEach((m) => {
+      const id = m.scrap_item_id;
+      if (!byItem[id]) byItem[id] = { income: 0, buffer: 0, outward: 0 };
+      const qty = Number(m.quantity || 0);
+      if (m.type === 'inward') {
+        if (m.reference?.startsWith('Buffer Stock:')) {
+          bufferToday += qty;
+          byItem[id].buffer += qty;
+          bufferItems.push({
+            name: m.scrap_items?.name || 'Scrap Item',
+            reference: m.reference || 'Buffer Stock',
+            quantity: qty,
+          });
+        } else {
+          incomeToday += qty;
+          byItem[id].income += qty;
+        }
+      } else if (m.type === 'outward') {
+        outToday += qty;
+        byItem[id].outward += qty;
+      }
+    });
+
+    const rows = summary.map((s) => {
+      const stats = byItem[s.scrap_item_id] || { income: 0, buffer: 0, outward: 0 };
+      return {
+        scrap_item_id: s.scrap_item_id,
+        name: s.scrap_item_name,
+        income: stats.income,
+        buffer: stats.buffer,
+        outward: stats.outward,
+        current_stock: Number(s.current_stock || 0),
+      };
+    });
+
+    return { incomeToday, bufferToday, outToday, bufferItems, rows };
+  }, [movements, summary, reportDate]);
+
+  function handleExportDailyExcel() {
+    const escapeCsv = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
+    const lines = [
+      ['Daily Stock Report', reportDate].map(escapeCsv).join(','),
+      ['Income Today (kg)', dailyReport.incomeToday.toFixed(2), 'Buffer Added Today (kg)', dailyReport.bufferToday.toFixed(2), 'Outward Today (kg)', dailyReport.outToday.toFixed(2)].map(escapeCsv).join(','),
+      '',
+      ['Scrap Item', 'Income (kg)', 'Buffer Added (kg)', 'Outward (kg)', 'Current Stock (kg)'].map(escapeCsv).join(','),
+      ...dailyReport.rows.map((r) =>
+        [r.name, r.income.toFixed(2), r.buffer.toFixed(2), r.outward.toFixed(2), r.current_stock.toFixed(2)].map(escapeCsv).join(','),
+      ),
+    ];
+    if (dailyReport.bufferItems.length > 0) {
+      lines.push('', ['Buffer Items Added', 'Reference', 'Quantity (kg)'].map(escapeCsv).join(','));
+      dailyReport.bufferItems.forEach((b) => {
+        lines.push([b.name, b.reference, b.quantity.toFixed(2)].map(escapeCsv).join(','));
+      });
+    }
+    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `stock-daily-report-${reportDate}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
 
   function openInternalModal() {
     if (!canCreateStock) return;
@@ -186,6 +259,56 @@ export function StockPage({ onOpenLoad }: StockPageProps = {}) {
           <Sparkles size={16} /> Add Internal Scrap (No Purchase)
         </Button>}
       </div>
+
+      {/* Daily Stock Report & Excel Export */}
+      <Card
+        title="Daily Stock Report"
+        subtitle="Income, outward, and buffer stock added for the selected date"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="date"
+              value={reportDate}
+              onChange={(e) => setReportDate(e.target.value)}
+              className="h-8 w-auto text-xs"
+              aria-label="Daily report date"
+            />
+            <Button size="sm" variant="outline" onClick={handleExportDailyExcel}>
+              <FileSpreadsheet size={15} /> Export Excel (.csv)
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200">
+              <p className="text-emerald-700 font-medium">Income ({reportDate})</p>
+              <p className="text-lg font-bold text-emerald-900 mt-0.5">{formatWeight(dailyReport.incomeToday)}</p>
+            </div>
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200">
+              <p className="text-amber-700 font-medium">Buffer Stock Added ({reportDate})</p>
+              <p className="text-lg font-bold text-amber-900 mt-0.5">{formatWeight(dailyReport.bufferToday)}</p>
+            </div>
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200">
+              <p className="text-red-700 font-medium">Outward ({reportDate})</p>
+              <p className="text-lg font-bold text-red-900 mt-0.5">{formatWeight(dailyReport.outToday)}</p>
+            </div>
+          </div>
+
+          {dailyReport.bufferItems.length > 0 && (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+              <p className="font-semibold text-slate-700">Buffer Items Added on {reportDate}:</p>
+              <div className="flex flex-wrap gap-2">
+                {dailyReport.bufferItems.map((b, idx) => (
+                  <span key={idx} className="px-2.5 py-1 rounded bg-white border border-slate-200 text-slate-700">
+                    <strong>{b.name}</strong>: {formatWeight(b.quantity)} <span className="text-slate-400">({b.reference})</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </Card>
 
       {/* Stock summary cards */}
       {summary.length === 0 ? (

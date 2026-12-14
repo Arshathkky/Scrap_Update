@@ -22,6 +22,23 @@ import { BilletCostingSheet } from '@/components/production/BilletCostingSheet';
 import { ScrapMixMatrix } from '@/components/production/ScrapMixMatrix';
 import { hasPermission } from '@/lib/permissions';
 
+const BILLET_TYPE_GROUPS = [
+  { group: 'Imported Billet', options: ['Imported billet'] },
+  {
+    group: 'Local Billet - Cable Billets Total',
+    options: ['Cable', 'Cable(2 MT) + Ingot (1 MT)', 'Cable (2.5 MT) + Ingot (0.5 MT)'],
+  },
+  {
+    group: 'Local Billet - ULR Total',
+    options: ['ULR (bus 8.5 MT)', 'ULR - Thickness / Net', 'ULR (bus 4.25 MT + ingot 4.25 MT) - Net'],
+  },
+  { group: 'Local Billet - Binding Wire Total', options: ['Local Billet - Binding Wire Total'] },
+  {
+    group: 'Ladder Billet Total',
+    options: ['ladder (bus)', 'ladder (bus + Profile)', 'ladder 1'],
+  },
+];
+
 const LOCAL_STORAGE_RECIPES_KEY = 'scrap_casting_recipes_v1';
 const LOCAL_STORAGE_BATCH_RUNS_KEY = 'scrap_casting_batch_runs_v1';
 
@@ -50,7 +67,7 @@ export function ProductionPage() {
   const canCreate = hasPermission(profile, 'production', 'create');
   const canEdit = hasPermission(profile, 'production', 'edit');
   const canDelete = hasPermission(profile, 'production', 'delete');
-  const [activeTab, setActiveTab] = useState<'costing_sheet' | 'mix_matrix' | 'batches' | 'analytics' | 'adhoc'>('costing_sheet');
+  const [activeTab, setActiveTab] = useState<'batches' | 'costing_sheet' | 'mix_matrix' | 'analytics' | 'adhoc'>('batches');
   const [records, setRecords] = useState<ProductionUsageWithItem[]>([]);
   const [scrapItems, setScrapItems] = useState<ScrapItem[]>([]);
   const [stockSummary, setStockSummary] = useState<StockSummary[]>([]);
@@ -73,6 +90,35 @@ export function ProductionPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Daily in-house output (billet cut pcs from last batch casting & extrusion)
+  const [inhouseOutputForm, setInhouseOutputForm] = useState({
+    date: new Date().toISOString().slice(0, 10),
+    source: 'Casting Output' as 'Casting Output' | 'Extrusion Output',
+    batch_ref: '',
+    scrap_item_id: '',
+    quantity: '',
+  });
+  const [savingInhouse, setSavingInhouse] = useState(false);
+
+  async function handleSaveInhouseOutput() {
+    if (!canCreate) return;
+    const qty = parseFloat(inhouseOutputForm.quantity) || 0;
+    const itemId = inhouseOutputForm.scrap_item_id || scrapItems.find((s) => s.name.toLowerCase().includes('billet cut'))?.id || scrapItems[0]?.id;
+    if (!itemId || qty <= 0) return;
+    setSavingInhouse(true);
+    const refLabel = `${inhouseOutputForm.date} ${inhouseOutputForm.source}${inhouseOutputForm.batch_ref.trim() ? ` (${inhouseOutputForm.batch_ref.trim()})` : ''}`;
+    await supabase.from('stock_movements').insert({
+      scrap_item_id: itemId,
+      type: 'inward',
+      quantity: qty,
+      reference: `In-House Output: ${refLabel}`,
+      created_by: user?.id,
+    });
+    setInhouseOutputForm((f) => ({ ...f, batch_ref: '', quantity: '' }));
+    setSavingInhouse(false);
+    loadData();
+  }
+
   // Load Batch form
   const [loadBatchForm, setLoadBatchForm] = useState({
     batchesToLoad: '1',
@@ -80,8 +126,13 @@ export function ProductionPage() {
     billet_output_kg: '',
     batch_status: 'completed' as 'completed' | 'partial' | 'stopped_maintenance',
     planned_month: new Date().toISOString().slice(0, 7),
+    billet_type: 'Cable',
+    quality_grade: 'Grade A (Prime)',
+    extrusion_die: 'Cable / Conductor Die',
+    die_number: '',
     notes: '',
   });
+  const [selectedLoadByItem, setSelectedLoadByItem] = useState<Record<string, string>>({});
 
   // Recipe editing form
   const [recipeForm, setRecipeForm] = useState({
@@ -317,12 +368,17 @@ export function ProductionPage() {
   function openLoadBatch() {
     if (!canCreate) return;
     setError(null);
+    setSelectedLoadByItem({});
     setLoadBatchForm({
       batchesToLoad: '1',
       furnace_number: 'Furnace #1',
       billet_output_kg: '',
       batch_status: 'completed',
       planned_month: new Date().toISOString().slice(0, 7),
+      billet_type: 'Cable',
+      quality_grade: 'Grade A (Prime)',
+      extrusion_die: 'Cable / Conductor Die',
+      die_number: '',
       notes: '',
     });
     setLoadBatchModalOpen(true);
@@ -352,7 +408,7 @@ export function ProductionPage() {
 
     const itemsConsumed = recipeStockCalculations.ingredientDetails.map((ing) => {
       const qty = ing.neededPerBatch * count;
-      const alloc = allocateCost(ing.scrap_item_id, qty);
+      const alloc = allocateCost(ing.scrap_item_id, qty, selectedLoadByItem[ing.scrap_item_id] || undefined);
       return {
         scrap_item_id: ing.scrap_item_id,
         scrap_item_name: ing.name,
@@ -366,6 +422,13 @@ export function ProductionPage() {
 
     const totalBatchWeight = Number(currentRecipe.batch_size_kg) * count;
     const billetOutputKg = parseFloat(loadBatchForm.billet_output_kg) || 0;
+    const yieldPct = totalBatchWeight > 0 && billetOutputKg > 0 ? ((billetOutputKg / totalBatchWeight) * 100).toFixed(2) : null;
+    const extrusionMeta = [
+      loadBatchForm.billet_type,
+      loadBatchForm.quality_grade,
+      loadBatchForm.extrusion_die + (loadBatchForm.die_number.trim() ? ` (${loadBatchForm.die_number.trim()})` : ''),
+      yieldPct ? `Yield: ${yieldPct}%` : '',
+    ].filter(Boolean).join(' • ');
 
     // 1. Create outward stock movements and production usage records
     for (const item of itemsConsumed) {
@@ -403,7 +466,7 @@ export function ProductionPage() {
       planned_month: loadBatchForm.planned_month,
       items_consumed: itemsConsumed,
       status: loadBatchForm.batch_status,
-      notes: `${loadBatchForm.furnace_number} • ${loadBatchForm.notes || ''}`,
+      notes: [loadBatchForm.furnace_number, extrusionMeta, loadBatchForm.notes].filter(Boolean).join(' • '),
       created_by: user?.id || null,
       created_at: new Date().toISOString(),
     };
@@ -729,7 +792,7 @@ export function ProductionPage() {
         <div className="space-y-6">
           {/* Recipe Selector Bar */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Active Casting Recipe:</span>
               <Select
                 value={selectedRecipeId}
@@ -740,6 +803,25 @@ export function ProductionPage() {
                   <option key={r.id} value={r.id}>
                     {r.name} ({formatWeight(Number(r.batch_size_kg))} / batch)
                   </option>
+                ))}
+              </Select>
+              <Select
+                value=""
+                onChange={(e) => {
+                  if (!e.target.value) return;
+                  const match = recipes.find((r) => r.name.toLowerCase().includes(e.target.value.toLowerCase()));
+                  if (match) setSelectedRecipeId(match.id);
+                }}
+                className="w-64 text-xs"
+                aria-label="Billet type preset"
+              >
+                <option value="">Billet Type Reference...</option>
+                {BILLET_TYPE_GROUPS.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.options.map((opt) => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </optgroup>
                 ))}
               </Select>
             </div>
@@ -903,6 +985,63 @@ export function ProductionPage() {
               </Card>
             </div>
           </div>
+
+          {/* Daily In-House Output (Billet Cut Pcs from Casting & Extrusion) */}
+          <Card
+            title="Daily In-House Scrap Collection (Billet Cut Pcs / Casting & Extrusion Output)"
+            subtitle={`Daily max 2 casting batches recommended • Loaded today: ${batchRuns.filter((r) => (r.created_at || '').slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, r) => s + Number(r.batches_count || 0), 0)} / 2 batches`}
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+              <Field label="Date">
+                <Input
+                  type="date"
+                  value={inhouseOutputForm.date}
+                  onChange={(e) => setInhouseOutputForm((f) => ({ ...f, date: e.target.value }))}
+                />
+              </Field>
+              <Field label="Output Source">
+                <Select
+                  value={inhouseOutputForm.source}
+                  onChange={(e) => setInhouseOutputForm((f) => ({ ...f, source: e.target.value as 'Casting Output' | 'Extrusion Output' }))}
+                >
+                  <option value="Casting Output">Casting Output</option>
+                  <option value="Extrusion Output">Extrusion Output</option>
+                </Select>
+              </Field>
+              <Field label="Batch No. / Ref">
+                <Input
+                  value={inhouseOutputForm.batch_ref}
+                  onChange={(e) => setInhouseOutputForm((f) => ({ ...f, batch_ref: e.target.value }))}
+                  placeholder="e.g. Batch 5 & 6"
+                />
+              </Field>
+              <Field label="In-House Scrap Item">
+                <Select
+                  value={inhouseOutputForm.scrap_item_id || scrapItems.find((s) => s.name.toLowerCase().includes('billet cut'))?.id || ''}
+                  onChange={(e) => setInhouseOutputForm((f) => ({ ...f, scrap_item_id: e.target.value }))}
+                >
+                  {scrapItems.map((si) => (
+                    <option key={si.id} value={si.id}>{si.name}</option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Weight (kg)">
+                <Input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={inhouseOutputForm.quantity}
+                  onChange={(e) => setInhouseOutputForm((f) => ({ ...f, quantity: e.target.value }))}
+                  placeholder="0.00"
+                />
+              </Field>
+              {canCreate && (
+                <Button onClick={handleSaveInhouseOutput} disabled={savingInhouse || !(parseFloat(inhouseOutputForm.quantity) > 0)}>
+                  <Plus size={16} /> Add to Stock
+                </Button>
+              )}
+            </div>
+          </Card>
 
           {/* Casting Batch Execution History */}
           <Card
@@ -1225,20 +1364,95 @@ export function ProductionPage() {
             </Field>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Billet Type">
+              <Select
+                value={loadBatchForm.billet_type}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, billet_type: e.target.value })}
+              >
+                {BILLET_TYPE_GROUPS.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.options.map((opt) => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Billet Quality / Grade">
+              <Select
+                value={loadBatchForm.quality_grade}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, quality_grade: e.target.value })}
+              >
+                <option value="Grade A (Prime)">Grade A (Prime)</option>
+                <option value="Grade B (Commercial)">Grade B (Commercial)</option>
+                <option value="Re-melt / Hold">Re-melt / Hold</option>
+              </Select>
+            </Field>
+            <Field label="Target Extrusion / Die">
+              <Select
+                value={loadBatchForm.extrusion_die}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, extrusion_die: e.target.value })}
+              >
+                <option value="Cable / Conductor Die">Cable / Conductor Die</option>
+                <option value="Net / Thickness Die">Net / Thickness Die</option>
+                <option value="Ladder Section Die">Ladder Section Die</option>
+                <option value="Profile / Custom Die">Profile / Custom Die</option>
+              </Select>
+            </Field>
+            <Field label="Die Number / Size (Optional)">
+              <Input
+                value={loadBatchForm.die_number}
+                onChange={(e) => setLoadBatchForm({ ...loadBatchForm, die_number: e.target.value })}
+                placeholder="e.g. DIE-104 / 6mm"
+              />
+            </Field>
+          </div>
+
           {/* Live Preview of Deductions */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-            <p className="text-xs font-semibold text-slate-700">Stock Deductions &amp; Load Cost Preview (Cost/kg incl. freight):</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-700">Stock Deductions &amp; Load Cost Preview (Cost/kg incl. freight):</p>
+              {(() => {
+                const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
+                const meltKg = (recipeStockCalculations?.batchSize || 0) * count;
+                const outKg = parseFloat(loadBatchForm.billet_output_kg) || 0;
+                const yPct = meltKg > 0 && outKg > 0 ? (outKg / meltKg) * 100 : null;
+                return yPct !== null ? (
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                    Yield: {yPct.toFixed(2)}%
+                  </span>
+                ) : null;
+              })()}
+            </div>
             <div className="space-y-2 text-xs">
               {recipeStockCalculations?.ingredientDetails.map((ing) => {
                 const count = parseFloat(loadBatchForm.batchesToLoad) || 0;
                 const toDeduct = ing.neededPerBatch * count;
-                const alloc = allocateCost(ing.scrap_item_id, toDeduct);
+                const availableLots = allocateCost.getAvailableLots(ing.scrap_item_id);
+                const preferredTxId = selectedLoadByItem[ing.scrap_item_id] || '';
+                const alloc = allocateCost(ing.scrap_item_id, toDeduct, preferredTxId || undefined);
                 return (
-                  <div key={ing.scrap_item_id} className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
+                  <div key={ing.scrap_item_id} className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1.5">
                     <div className="flex justify-between items-center text-slate-700">
-                      <span>{ing.name} ({formatWeight(ing.neededPerBatch)} per batch):</span>
+                      <span className="font-semibold">{ing.name} ({formatWeight(ing.neededPerBatch)} per batch):</span>
                       <span className="font-bold text-red-600">-{formatWeight(toDeduct)}</span>
                     </div>
+                    {availableLots.length > 0 && (
+                      <Select
+                        value={preferredTxId}
+                        onChange={(e) => setSelectedLoadByItem((prev) => ({ ...prev, [ing.scrap_item_id]: e.target.value }))}
+                        className="h-7 text-[11px]"
+                        aria-label={`Select supplier load for ${ing.name}`}
+                      >
+                        <option value="">Auto (FIFO) — oldest completed load first</option>
+                        {availableLots.map((lot) => (
+                          <option key={lot.transaction_id} value={lot.transaction_id}>
+                            {lot.transaction_number} {lot.supplier_name ? `(${lot.supplier_name})` : ''} — {lot.remaining_kg.toFixed(0)} kg @ LKR {lot.cost_per_kg.toFixed(2)}/kg
+                          </option>
+                        ))}
+                      </Select>
+                    )}
                     {toDeduct > 0 && (
                       <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-500">
                         <span>Avg Cost/kg: <strong className="text-slate-800">{formatCurrency(alloc.avgCostPerKg)}/kg</strong> • Total: <strong className="text-emerald-700">{formatCurrency(alloc.totalCost)}</strong></span>
