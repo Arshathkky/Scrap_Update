@@ -22,6 +22,7 @@ const ALL_PERMISSIONS = [
   { key: 'vehicles', label: 'Vehicles', actions: [...PERMISSION_ACTIONS] },
   { key: 'stock', label: 'Stock Overview', actions: [...PERMISSION_ACTIONS] },
   { key: 'production', label: 'Casting & Production', actions: [...PERMISSION_ACTIONS] },
+  { key: 'extrusion', label: 'Extrusion Production', actions: [...PERMISSION_ACTIONS] },
   { key: 'targets', label: 'Supplier Targets', actions: [...PERMISSION_ACTIONS] },
 ];
 

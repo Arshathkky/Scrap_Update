@@ -11,6 +11,7 @@ import { ScrapItemsPage } from '@/pages/ScrapItemsPage';
 import { VehiclesPage } from '@/pages/VehiclesPage';
 import { StockPage } from '@/pages/StockPage';
 import { ProductionPage } from '@/pages/ProductionPage';
+import { ExtrusionPage } from '@/pages/ExtrusionPage';
 import { TargetsPage } from '@/pages/TargetsPage';
 import { UserManagementPage } from '@/pages/UserManagementPage';
 import { Spinner } from '@/components/ui/Common';
@@ -48,6 +49,7 @@ function AppContent() {
     vehicles: <VehiclesPage />,
     stock: <StockPage onOpenLoad={openLoad} />,
     production: <ProductionPage />,
+    extrusion: <ExtrusionPage />,
     targets: <TargetsPage onOpenLoad={openLoad} />,
     users: <UserManagementPage />,
   };

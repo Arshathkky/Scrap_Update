@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog, RotateCcw } from 'lucide-react';
+import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog, RotateCcw, Layers } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { ROLE_LABELS } from '@/lib/utils';
 import { UserRole } from '@/lib/types';
@@ -15,6 +15,7 @@ export type PageKey =
   | 'vehicles'
   | 'stock'
   | 'production'
+  | 'extrusion'
   | 'targets'
   | 'users';
 
@@ -35,6 +36,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'vehicles', label: 'Vehicles', icon: Truck, roles: ['management', 'scrap_controller'] },
   { key: 'stock', label: 'Stock Overview', icon: Boxes, roles: ['management', 'scrap_controller', 'production'] },
   { key: 'production', label: 'Casting & Production', icon: Factory, roles: ['management', 'production'] },
+  { key: 'extrusion', label: 'Extrusion Production', icon: Layers, roles: ['management', 'production'] },
   { key: 'targets', label: 'Supplier Targets', icon: Target, roles: ['management'] },
   { key: 'users', label: 'User Management', icon: UserCog, roles: ['management'] },
 ];
