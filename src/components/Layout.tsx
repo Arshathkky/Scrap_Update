@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Recycle, LogOut, Menu, X, LayoutDashboard, Truck, Package, Users, ClipboardList, Boxes, Factory, Target, CreditCard, UserCog, RotateCcw, Layers } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { ROLE_LABELS } from '@/lib/utils';
@@ -55,6 +55,21 @@ export function Layout({ currentPage, onNavigate, children }: LayoutProps) {
     return hasPermission(profile, item.key, 'view');
   });
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      const num = event.key === '0' ? 10 : parseInt(event.key, 10);
+      if (Number.isNaN(num) || num < 1 || num > visibleItems.length) return;
+      event.preventDefault();
+      onNavigate(visibleItems[num - 1].key);
+      setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visibleItems, onNavigate]);
+
   const navContent = (
     <nav className="space-y-1">
       {visibleItems.map((item) => {
@@ -74,7 +89,7 @@ export function Layout({ currentPage, onNavigate, children }: LayoutProps) {
             }`}
           >
             <Icon size={18} className={active ? 'text-emerald-400' : ''} />
-            <span>{item.label}</span>
+            <span className="flex-1 text-left">{item.label}</span>
           </button>
         );
       })}

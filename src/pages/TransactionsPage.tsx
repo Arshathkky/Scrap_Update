@@ -251,7 +251,14 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [transactions, setTransactions] = useState<TransactionRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('active');
+  const [quickSupplierOpen, setQuickSupplierOpen] = useState(false);
+  const [quickSupplierForm, setQuickSupplierForm] = useState({
+    name: '',
+    phone: '',
+    itemPrices: [{ scrap_item_id: '', price_per_kg: '' }] as Array<{ scrap_item_id: string; price_per_kg: string }>,
+  });
+  const [savingQuickSupplier, setSavingQuickSupplier] = useState(false);
   const [supplierFilter, setSupplierFilter] = useState<string>('all');
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
@@ -306,7 +313,8 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return transactions.filter((t) => {
-      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      if (statusFilter === 'active' && t.status === 'completed') return false;
+      if (statusFilter !== 'all' && statusFilter !== 'active' && t.status !== statusFilter) return false;
       const supId = t.suppliers?.id || t.supplier_id;
       if (supplierFilter !== 'all' && supId !== supplierFilter) return false;
       const txDate = (t.request_date || t.created_at || '').slice(0, 10);
@@ -337,6 +345,46 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
     } finally {
       setExportingListPdf(false);
     }
+  }
+
+  async function handleQuickCreateSupplier() {
+    if (!quickSupplierForm.name.trim()) return;
+    setSavingQuickSupplier(true);
+    setCreateError(null);
+    const { data, error } = await supabase
+      .from('suppliers')
+      .insert({
+        name: quickSupplierForm.name.trim(),
+        phone: quickSupplierForm.phone.trim() || null,
+      })
+      .select('id, name')
+      .single();
+
+    if (error || !data?.id) {
+      setCreateError(error?.message || 'Could not create supplier.');
+      setSavingQuickSupplier(false);
+      return;
+    }
+
+    const validPrices = quickSupplierForm.itemPrices.filter((p) => p.scrap_item_id && parseFloat(p.price_per_kg) > 0);
+    if (validPrices.length > 0) {
+      const today = new Date().toISOString().slice(0, 10);
+      await supabase.from('supplier_item_prices').insert(
+        validPrices.map((p) => ({
+          supplier_id: data.id,
+          scrap_item_id: p.scrap_item_id,
+          price_per_kg: parseFloat(p.price_per_kg),
+          effective_from: today,
+          effective_to: null,
+        })),
+      );
+    }
+
+    await loadOptions();
+    setCreateForm((f) => ({ ...f, supplier_id: data.id }));
+    setQuickSupplierOpen(false);
+    setQuickSupplierForm({ name: '', phone: '', itemPrices: [{ scrap_item_id: '', price_per_kg: '' }] });
+    setSavingQuickSupplier(false);
   }
 
   async function handleCreate() {
@@ -496,6 +544,7 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by stage">
+              <option value="active">Active Loads (Excl. Completed)</option>
               <option value="all">All Stages ({transactions.length})</option>
               {STATUS_FLOW.map((s) => (
                 <option key={s} value={s}>{STATUS_LABELS[s]}</option>
@@ -666,11 +715,87 @@ export function TransactionsPage({ initialTransactionId, onCloseLoad }: Transact
           </Field>
 
           <Field label="Supplier">
-            <Select value={createForm.supplier_id} onChange={(e) => setCreateForm({ ...createForm, supplier_id: e.target.value })}>
-              <option value="">Select supplier</option>
-              {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </Select>
+            <div className="flex items-center gap-2">
+              <Select value={createForm.supplier_id} onChange={(e) => setCreateForm({ ...createForm, supplier_id: e.target.value })} className="flex-1">
+                <option value="">Select supplier</option>
+                {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </Select>
+              <Button type="button" size="sm" variant="outline" onClick={() => setQuickSupplierOpen((o) => !o)}>
+                <Plus size={14} /> New Supplier
+              </Button>
+            </div>
           </Field>
+
+          {quickSupplierOpen && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 space-y-2.5 text-xs">
+              <p className="font-semibold text-blue-900">Quick Add Supplier &amp; Item Prices</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <Input
+                  value={quickSupplierForm.name}
+                  onChange={(e) => setQuickSupplierForm((f) => ({ ...f, name: e.target.value }))}
+                  placeholder="Supplier name *"
+                />
+                <Input
+                  value={quickSupplierForm.phone}
+                  onChange={(e) => setQuickSupplierForm((f) => ({ ...f, phone: e.target.value }))}
+                  placeholder="Phone (optional)"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-slate-600">Item Prices (optional):</span>
+                {quickSupplierForm.itemPrices.map((ip, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <Select
+                      value={ip.scrap_item_id}
+                      onChange={(e) =>
+                        setQuickSupplierForm((f) => ({
+                          ...f,
+                          itemPrices: f.itemPrices.map((row, i) => (i === idx ? { ...row, scrap_item_id: e.target.value } : row)),
+                        }))
+                      }
+                      className="flex-1 h-8 text-xs"
+                    >
+                      <option value="">Select scrap item...</option>
+                      {scrapItems.map((si) => (
+                        <option key={si.id} value={si.id}>{si.name}</option>
+                      ))}
+                    </Select>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      value={ip.price_per_kg}
+                      onChange={(e) =>
+                        setQuickSupplierForm((f) => ({
+                          ...f,
+                          itemPrices: f.itemPrices.map((row, i) => (i === idx ? { ...row, price_per_kg: e.target.value } : row)),
+                        }))
+                      }
+                      placeholder="LKR/kg"
+                      className="w-28 h-8 text-xs"
+                    />
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setQuickSupplierForm((f) => ({
+                      ...f,
+                      itemPrices: [...f.itemPrices, { scrap_item_id: '', price_per_kg: '' }],
+                    }))
+                  }
+                  className="text-[11px] text-blue-700 hover:underline font-medium"
+                >
+                  + Add another item price
+                </button>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => setQuickSupplierOpen(false)}>Cancel</Button>
+                <Button type="button" size="sm" onClick={handleQuickCreateSupplier} disabled={savingQuickSupplier || !quickSupplierForm.name.trim()}>
+                  {savingQuickSupplier ? <Spinner size={14} /> : 'Save Supplier'}
+                </Button>
+              </div>
+            </div>
+          )}
 
           <Field label="Vehicle Source">
             <Select value={createForm.vehicle_source} onChange={(e) => {
@@ -3264,11 +3389,7 @@ function TransactionDetail({ transactionId, onBack }: { transactionId: string; o
 
                     <div className="w-28">
                       <label className="text-xs font-semibold text-slate-600">{isScale2Item ? 'Scale 2 (kg)' : 'Item Weight (kg)'}</label>
-                      {isScale2Item ? (
-                        <p className="mt-2 text-sm font-bold text-slate-700">{formatWeight(sw)}</p>
-                      ) : (
-                        <Input type="number" min="0" step="0.001" value={row.scale2_weight} onChange={(e) => updateRow(idx, 'scale2_weight', e.target.value)} placeholder="0.000" className="mt-1" />
-                      )}
+                      <Input type="number" min="0" step="0.001" value={row.scale2_weight} onChange={(e) => updateRow(idx, 'scale2_weight', e.target.value)} placeholder="0.000" className="mt-1" />
                     </div>
 
                     <div className="w-36">
